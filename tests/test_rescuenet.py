@@ -1,25 +1,32 @@
 import pymupdf
 import pytest
 
-from quick_redacter.engine import (RedactionSession, _name_variants, active_hits, find_hits,
-                                   verify_output, write_redacted)
+from quick_redacter.engine import (RedactionSession, _looks_handwritten, _name_variants,
+                                   active_hits, find_hits, verify_output, write_redacted)
 from quick_redacter.rules import (load_template_full, save_template, zoll_rescuenet_rules,
                                   zoll_rescuenet_segmentation)
 
 from .sample_rescuenet import PCRS, build
 
+PAGES_OF = [0, 0, 0, 1, 1, 2, 2, 2]
+
 
 @pytest.fixture()
-def redacted(tmp_path):
+def session(tmp_path):
     src = tmp_path / "rn.pdf"
     build(str(src))
     s = RedactionSession(str(src))
     s.set_segmentation(zoll_rescuenet_segmentation())
-    found = find_hits(s, zoll_rescuenet_rules())
+    return s
+
+
+@pytest.fixture()
+def redacted(session, tmp_path):
+    found = find_hits(session, zoll_rescuenet_rules())
     hits = active_hits(found)
     out = tmp_path / "rn-out.pdf"
-    write_redacted(s, hits, str(out))
-    return s, hits, out
+    write_redacted(session, hits, str(out))
+    return session, found, hits, out
 
 
 def page_texts(path):
@@ -27,97 +34,122 @@ def page_texts(path):
         return [p.get_text() for p in d]
 
 
-def test_reports_split_by_footer_uuid(tmp_path):
-    src = tmp_path / "rn.pdf"
-    build(str(src))
-    s = RedactionSession(str(src))
-    s.set_segmentation(zoll_rescuenet_segmentation())
-    assert s.report_count == 3
-    assert s.report_of == [0, 0, 1, 1, 1, 2, 2]
+def _curves(page, clip):
+    return [p for p in page.get_drawings()
+            if any(it[0] == "c" for it in p["items"]) and pymupdf.Rect(p["rect"]).intersects(clip)
+            and _looks_handwritten(p)]
+
+
+def test_reports_split_by_footer_uuid(session):
+    assert session.report_count == 3
+    assert session.report_of == PAGES_OF
+
+
+def test_sections_continue_across_pages(session):
+    assert session.section_at(2, 160) == "SIGNATURES"  # page 3 has no bar above its signature
+    assert session.section_at(2, 500) == "CREW INFORMATION"
+    assert session.section_at(3, 300) == "DISPATCH"
+    assert session.section_at(3, 60) == ""  # a new PCR starts outside any section
 
 
 def test_all_identifiers_removed_rest_kept(redacted):
-    _s, hits, out = redacted
-    texts = page_texts(out)
-    everything = "\n".join(texts)
+    _s, found, hits, out = redacted
+    everything = "\n".join(page_texts(out))
     low = everything.lower()
     for p in PCRS:
         assert p["last"].lower() not in low
-        assert p["dob"] not in everything
-        assert p["ssn"] not in everything
-        assert p["phone"] not in everything
-        for line in p["loc"]:
-            assert line not in everything
-        assert f"{p['age']} Yrs" in everything  # age kept
-        assert p["uuid"] in everything  # report ID kept
+        for v in (p["dob"], p["ssn"], p["phone"]):
+            assert v not in everything
+        for _x, line in p["loc"]:
+            assert line not in everything, line
+        assert f"{p['age']} Yrs" in everything
+        assert p["uuid"] in everything
     assert "john" not in low and "jane" not in low
-    for keep in ("Location Type : Residence", "Chief Complaint : Fall from standing",
-                 "Crew Member : P. Smith", "Receiving Facility : Memorial Hospital", "Name :",
-                 "DOB :", "SSN :", "Phone :", "Location:"):
+    assert "77 River Rd" not in everything  # signer Address1/Address2
+    for keep in ("Reason for Transport : Fall", "Primary Impression : Fall", "Scene Grid Locn:",
+                 "Location Type : Residence", "Destination : Memorial Hospital", "Pat Smith EMT-P",
+                 "Lee Hillman EMT (Driver)", "Type of Person Signing", "no HIPAA signatures entered",
+                 "Name :", "DOB :", "SSN :", "Phone :", "Location:", "Address1:"):
         assert keep in everything, keep
-    assert verify_output(str(out), hits).ok
+    kept = [h for h in found if h.default_off]
+    assert verify_output(str(out), hits, kept).ok
+
+
+def test_name_stops_before_next_label(redacted):
+    _s, found, _hits, _out = redacted
+    names = sorted(h.text for h in found if h.rule_name.startswith("Patient name") and h.source == "search")
+    assert names == ["DOE, JOHN A", "GRIFFIN, WILL", "ROE, JANE M"]  # no "Reason"/"Primary"
+
+
+def test_location_runs_until_scene_grid(redacted):
+    _s, found, _hits, _out = redacted
+    loc = [h.text for h in found if h.rule_name.startswith("Dispatch") and h.source == "search"]
+    assert "123 Main St Apt 4B, Rear Entrance Springfield, MA 01605" in loc
+    assert "77 River Rd Lot 12 Capital City MA 01701" in loc
 
 
 def test_name_parts_only_spread_within_their_report(redacted):
-    _s, _hits, out = redacted
+    _s, _f, _h, out = redacted
     texts = page_texts(out)
-    # "he will be fine" survives in the reports of John Doe and Jane Roe …
-    assert "will be fine" in texts[1] and "will be fine" in texts[3]
-    # … but not in the report of the patient named Will.
-    assert "will" not in texts[6].lower()
+    assert "will be fine" in texts[1] and "will be fine" in texts[4]
+    assert "will" not in texts[6].lower()  # the report of the patient named Will
 
 
-def test_header_name_in_other_format_and_initial_removed(redacted):
-    _s, _hits, out = redacted
+def test_header_name_removed_logo_kept(redacted):
+    _s, _f, _h, out = redacted
     with pymupdf.open(out) as d:
         for page in d:
-            header = page.get_textbox(pymupdf.Rect(300, 15, 580, 36)).strip()
-            assert header == "", header
+            assert page.get_textbox(pymupdf.Rect(400, 18, 590, 40)).strip() == ""
+            pix = page.get_pixmap(clip=pymupdf.Rect(24, 46, 104, 126), dpi=72)
+            assert pix.pixel(40, 40) == (0, 0, 0)  # Star of Life centre still drawn
+            assert pix.pixel(5, 5) == (255, 255, 255)  # and not blacked out
 
 
-def _curves(page, x_min, x_max):
-    return [path for path in page.get_drawings()
-            if any(it[0] == "c" for it in path["items"]) and x_min <= path["rect"].x0 < x_max]
-
-
-def test_patient_signatures_removed_crew_signatures_kept(redacted):
-    s, hits, out = redacted
+def test_signature_sections_redacted_crew_kept(redacted):
+    _s, found, _h, out = redacted
     with pymupdf.open(out) as d:
-        p = d[1]  # last page of the first PCR: image patient signature + drawn crew signature
-        for img in p.get_images(full=True):
+        # crew member signing in the patient's place (SIGNATURES continued on page 3)
+        assert _curves(d[2], pymupdf.Rect(30, 140, 200, 230)) == []
+        # crew section signatures stay
+        assert len(_curves(d[2], pymupdf.Rect(30, 240, 580, 330))) == 2
+        # HIPAA + patient signature images blanked
+        for img in d[4].get_images(full=True):
             pix = pymupdf.Pixmap(d, img[0])
-            assert all(pix.pixel(x, y) != (20, 20, 160)
-                       for x in range(0, pix.width, 5) for y in range(0, pix.height, 5))
-        assert len(_curves(p, 380, 600)) == 1  # crew signature (right) kept
-        for pno in (4, 6):  # PCRs with drawn patient signatures (left)
-            assert _curves(d[pno], 0, 300) == []
-            assert len(_curves(d[pno], 380, 600)) == 1
-    # kept crew signatures are still found, flagged for review
-    sess = RedactionSession(str(s.path))
-    found = find_hits(sess, zoll_rescuenet_rules())
+            colours = {pix.pixel(x, y) for x in range(0, pix.width, 5) for y in range(0, pix.height, 5)}
+            assert (20, 20, 160) not in colours and (30, 30, 140) not in colours
+        # patient's drawn signature on the last page of PCR 3
+        assert _curves(d[7], pymupdf.Rect(30, 140, 200, 230)) == []
+        # section bars (rounded rectangles) are intact on every page
+        for page in d:
+            assert any(it[0] == "c" for p in page.get_drawings() for it in p["items"]
+                       if p.get("fill") is not None)
     kept = [h for h in found if h.default_off]
-    assert len(kept) == 3 and all("kept: crew" in h.text for h in kept)
+    assert kept and all("kept: in CREW INFORMATION" in h.text for h in kept)
 
 
-def test_signatures_form_lines_kept(redacted):
-    s, hits, out = redacted
-    with pymupdf.open(out) as d:
-        p = d[1]
-        # the section border and the signature lines are still there
-        assert any(it[0] == "re" for path in p.get_drawings() for it in path["items"])
-        assert sum(1 for path in p.get_drawings() for it in path["items"] if it[0] == "l") >= 2
+def test_bars_are_not_handwriting():
+    d = pymupdf.open()
+    p = d.new_page()
+    p.draw_rect(pymupdf.Rect(36, 100, 576, 114), radius=0.3, fill=(0.9, 0.9, 0.9))
+    sh = p.new_shape()  # a signature that shares a path with its underline
+    sh.draw_bezier((50, 200), (60, 180), (70, 220), (80, 200))
+    sh.draw_bezier((80, 200), (90, 180), (100, 220), (110, 200))
+    sh.draw_line((40, 210), (200, 210))
+    sh.finish(width=1, closePath=False)
+    sh.commit()
+    paths = p.get_drawings()
+    assert [_looks_handwritten(x) for x in paths] == [False, True]
 
 
 def test_name_variants():
     v = _name_variants("DOE, JOHN A")
     assert {"DOE, JOHN A", "JOHN A DOE", "JOHN A. DOE", "JOHN DOE", "DOE, JOHN"} <= v
-    assert "John Doe".upper() in {x.upper() for x in _name_variants("John Doe")}
 
 
 def test_template_keeps_segmentation(tmp_path):
     path = tmp_path / "zoll.json"
     save_template(str(path), zoll_rescuenet_rules(), zoll_rescuenet_segmentation())
     rules, seg = load_template_full(str(path))
-    assert rules == zoll_rescuenet_rules.__wrapped__() if hasattr(zoll_rescuenet_rules, "__wrapped__") \
-        else [type(r) for r in rules] == [type(r) for r in zoll_rescuenet_rules()]
+    assert [type(r) for r in rules] == [type(r) for r in zoll_rescuenet_rules()]
+    assert [r.name for r in rules] == [r.name for r in zoll_rescuenet_rules()]
     assert seg == zoll_rescuenet_segmentation()

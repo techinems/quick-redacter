@@ -15,11 +15,14 @@ An offline desktop app (macOS first; it also runs anywhere Python and Qt run) fo
 * **Report boundaries.** In a PDF that combines many PCRs, each report is identified by
   an ID on every page, such as the footer UUID in ZOLL RescueNet exports. Page numbers
   can't be used, because "Page X of Y" counts across the whole document.
-* **Signatures.** Signature images, and signatures drawn as vector ink, near a
-  "Signature" label are removed. Each signature is matched to its nearest label, and
-  ones labelled for the crew (Crew, Medic, Paramedic, EMT…) are kept. Kept signatures
-  are still listed, unticked, in Review. Boxes, table borders and signature lines are
-  left alone.
+* **Signatures.** Signature images, and signatures drawn as vector ink, are removed from
+  the form's signature sections (SIGNATURES, HIPAA, refusal…), whoever signed. Sections
+  continue across page breaks. Signatures elsewhere, such as CREW INFORMATION, are kept
+  and listed unticked in Review. Logos repeated on several pages, boxes, section bars
+  and signature lines are never touched. A "near a label" mode exists for other forms.
+* **Learns the form's labels.** A phrase ending in a colon that repeats across reports
+  (for example "Reason for Transport:") is a field label, so a value never swallows the
+  start of the next field.
 * **Page-by-page preview.** Pending boxes are drawn over each page. **Show Result** (R)
   renders the page exactly as it will be saved.
 * **Review list.** Every match is listed. Untick one, or click its box on the page, to
@@ -52,11 +55,12 @@ The RescueNet rule set is loaded automatically on first launch. You can also add
 
 | What | How |
 |---|---|
-| `Name :` | Redacts the value after the label. The full name, in any format (including the top-right page header and the "Printed Name" in the signatures section), is then removed from the whole document. First and last names on their own are removed only within the same PCR. |
+| `Name :` | Redacts the value after the label, stopping before the next field (e.g. "Reason for Transport :"). The full name, in any format (including the top-right page header and the "Printed Name" in the signatures section), is then removed from the whole document. First and last names on their own are removed only within the same PCR. |
 | `DOB :` | Redacts only the date; `Age :` stays. The date is removed everywhere else too. |
 | `SSN :`, `Phone :` | Redacts the value after the label and every other occurrence, such as a callback number in the narrative. As a safety net, any SSN- or phone-shaped number anywhere is also redacted. |
-| `Location:` | The dispatch address, including up to two continuation lines in the same column. It's also removed anywhere else it appears. |
-| Signatures | Patient signatures (images and pen strokes within 1 inch of a "Signature" label) are removed. Each signature is matched to its nearest label. Crew signatures (nearest label mentions Crew/Medic/Paramedic/EMT/Provider/Attendant/Driver/Partner) are kept but listed unticked in Review. Any other signature label (e.g. receiving nurse, authorized representative) is redacted. |
+| `Location:` | The dispatch address: everything in that column from the label down to `Scene Grid Locn:` (usually blank, so not redacted). It's also removed anywhere else it appears. |
+| `Address1:`, `Address2:` | The signer's address in the signatures section. |
+| Signatures | Everything signature-like inside sections whose grey-bar header matches SIGNATURE, HIPAA, REFUSAL, CONSENT, AUTHORIZATION, RELEASE, VALUABLES or BELONGINGS is removed. That includes a crew member signing in the patient's place. Signatures in other sections (CREW INFORMATION) are kept and listed unticked in Review. The Star of Life and other letterhead repeated on several pages are never touched. |
 | Report boundaries | The PCR's UUID in the bottom 20 % of each page. The Rules tab shows how many PCRs were detected, and each page thumbnail shows its PCR number. |
 
 Labels are matched case-insensitively and with or without a space before the colon.

@@ -13,7 +13,8 @@ from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QDialogButtonBox, 
                                QPlainTextEdit, QPushButton, QSpinBox, QStackedWidget,
                                QVBoxLayout, QWidget)
 
-from ..rules import (CREW_REGEX, DATE_REGEX, SCOPE_LABELS, TARGET_LABELS, UUID_REGEX, AreaRule, ImageRule,
+from ..rules import (CREW_REGEX, DATE_REGEX, SCOPE_LABELS, SIGNATURE_SECTIONS_REGEX, TARGET_LABELS,
+                     UUID_REGEX, AreaRule, ImageRule,
                      PageScope, SearchRule, Segmentation)
 
 
@@ -148,6 +149,9 @@ class SearchRuleDialog(QDialog):
         self.extra_lines.setToolTip("The value may continue on this many lines below, starting in the "
                                     "same column (e.g. a two-line address)")
         f.addRow("Continues on lines below (max)", self.extra_lines)
+        self.until_regex = QLineEdit(rule.until_regex)
+        self.until_regex.setPlaceholderText("regex, e.g. Scene\\s*Grid: take every line down to that field")
+        f.addRow("…or continues until field", self.until_regex)
 
         # --- box options
         bx = QWidget()
@@ -223,7 +227,7 @@ class SearchRuleDialog(QDialog):
 
         self._timer = QTimer(self, singleShot=True, interval=250)
         self._timer.timeout.connect(self._test)
-        for w in (self.pattern, self.stop_regex, self.value_regex, self.scope.value):
+        for w in (self.pattern, self.stop_regex, self.value_regex, self.scope.value, self.until_regex):
             w.textChanged.connect(self._timer.start)
         for w in (self.regex, self.case, self.stop_at_label, self.spread, self.spread_parts, self.spread_lower):
             w.toggled.connect(self._timer.start)
@@ -253,7 +257,8 @@ class SearchRuleDialog(QDialog):
             return "Enter text or a pattern to find."
         for label, text, is_re in (("Find", self.pattern.text(), self.regex.isChecked()),
                                    ("Stop before", self.stop_regex.text(), True),
-                                   ("Only redact", self.value_regex.text(), True)):
+                                   ("Only redact", self.value_regex.text(), True),
+                                   ("Until field", self.until_regex.text(), True)):
             if is_re and text:
                 try:
                     re.compile(text)
@@ -294,6 +299,7 @@ class SearchRuleDialog(QDialog):
         r.stop_regex = self.stop_regex.text().strip()
         r.value_regex = self.value_regex.text().strip()
         r.extra_lines = self.extra_lines.value()
+        r.until_regex = self.until_regex.text().strip()
         r.parts_scope = self.parts_scope.currentData()
         r.dx, r.dy = self.dx.value(), self.dy.value()
         r.width, r.height = self.width.value(), self.height.value()
@@ -315,6 +321,14 @@ class ImageRuleDialog(QDialog):
         self._rule = copy.deepcopy(rule)
         self._tester = tester
         self.name = QLineEdit(rule.name)
+        self.mode = QComboBox()
+        self.mode.addItem("Inside form sections (e.g. SIGNATURES, HIPAA)", "sections")
+        self.mode.addItem("Near a text label", "near_label")
+        self.mode.setCurrentIndex(max(0, self.mode.findData(rule.mode)))
+        self.sections = QLineEdit(rule.sections)
+        self.sections.setPlaceholderText("regex of section headers, e.g. SIGNATURE|HIPAA|REFUSAL")
+        sec_btn = QPushButton("Default")
+        sec_btn.clicked.connect(lambda: self.sections.setText(SIGNATURE_SECTIONS_REGEX))
         self.pattern = QLineEdit(rule.pattern)
         self.regex = QCheckBox("Regular expression")
         self.regex.setChecked(rule.regex)
@@ -331,6 +345,11 @@ class ImageRuleDialog(QDialog):
         self.result = QLabel()
         form = QFormLayout()
         form.addRow("Name", self.name)
+        form.addRow("Redact signatures", self.mode)
+        srow = QHBoxLayout()
+        srow.addWidget(self.sections, 1)
+        srow.addWidget(sec_btn)
+        form.addRow("Sections", srow)
         prow = QHBoxLayout()
         prow.addWidget(self.pattern, 1)
         prow.addWidget(self.regex)
@@ -343,9 +362,11 @@ class ImageRuleDialog(QDialog):
         form.addRow("", self.images)
         form.addRow("", self.drawings)
         form.addRow("Pages", self.scope)
-        hint = QLabel("Each signature belongs to its nearest label. Kept signatures are still listed "
-                      "(unticked) in Review so you can check them. Boxes, table borders, underlines and "
-                      "full-page backgrounds are left alone.")
+        hint = QLabel("Sections: centred all-caps headers (grey bars) start a section, which continues "
+                      "across page breaks until the next header; everything signature-like inside a "
+                      "matching section is redacted, whoever signed. Near a label: each signature "
+                      "belongs to its nearest label. Items not redacted are listed unticked in Review. "
+                      "Logos repeated on several pages, boxes, bars and underlines are never touched.")
         hint.setWordWrap(True)
         hint.setStyleSheet("color: gray")
         bb = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
@@ -361,13 +382,24 @@ class ImageRuleDialog(QDialog):
         self.pattern.textChanged.connect(self._timer.start)
         self.distance.valueChanged.connect(self._timer.start)
         self.keep_near.textChanged.connect(self._timer.start)
+        self.sections.textChanged.connect(self._timer.start)
+        self.mode.currentIndexChanged.connect(self._sync_mode)
+        self._sync_mode()
         for w in (self.regex, self.images, self.drawings):
             w.toggled.connect(self._timer.start)
+        self._timer.start()
+
+    def _sync_mode(self):
+        sec = self.mode.currentData() == "sections"
+        self.sections.setEnabled(sec)
+        for w in (self.pattern, self.regex, self.distance, self.keep_near):
+            w.setEnabled(not sec)
         self._timer.start()
 
     def _test(self):
         if self._tester:
             try:
+                re.compile(self.sections.text())
                 re.compile(self.keep_near.text())
             except re.error as e:
                 self.result.setText(f"<span style='color:#c0392b'>Keep: invalid regex ({e})</span>")
@@ -383,6 +415,8 @@ class ImageRuleDialog(QDialog):
         r.regex = self.regex.isChecked()
         r.distance = self.distance.value()
         r.keep_near = self.keep_near.text().strip()
+        r.mode = self.mode.currentData()
+        r.sections = self.sections.text().strip()
         r.include_images = self.images.isChecked()
         r.include_drawings = self.drawings.isChecked()
         r.scope = self.scope.scope()

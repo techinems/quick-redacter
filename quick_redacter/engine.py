@@ -151,9 +151,93 @@ class RedactionSession:
         self.segmentation: Segmentation | None = None
         self.report_of: list[int] = [0] * self.doc.page_count
         self.report_keys: list[str] = []
+        self._labels: set[tuple[str, ...]] | None = None
+        self._sections: list[list[tuple[float, str]]] | None = None
+        self._section_top: list[str] = []
+        self._drawings: dict[int, list[dict]] = {}
+
+    # -- field labels learned from the document itself
+    def known_labels(self) -> set[tuple[str, ...]]:
+        """Multi-word labels such as ("reason", "for", "transport").
+
+        Every word run that ends in a label ("Word:" or "Word :") yields its
+        suffixes; a suffix seen in two or more reports (or pages, without
+        report boundaries) is a label of the form, while a suffix that also
+        swallows the end of a value ("A Reason for Transport") is not repeated.
+        """
+        if self._labels is None:
+            by_reports = self.segmentation is not None and self.report_count > 1
+            seen: dict[tuple[str, ...], set[int]] = {}
+            for p in range(self.page_count):
+                key = self.report_of[p] if by_reports else p
+                for ln in self.lines(p):
+                    words = _group_words(list(zip(ln.text, ln.boxes)))
+                    texts = ["".join(c for c, _ in w) for w in words]
+                    for k in range(len(texts)):
+                        if not _is_label_at(texts, k) or texts[k].startswith(":"):
+                            continue
+                        for start in range(k, max(-1, k - 5), -1):
+                            if start < k and _word_rect(words[start + 1]).x0 - _word_rect(words[start]).x1 > 6:
+                                break
+                            phrase = _label_phrase(texts[start:k + 1])
+                            seen.setdefault(phrase, set()).add(key)
+            self._labels = {ph for ph, keys in seen.items() if len(keys) >= 2}
+        return self._labels
+
+    # -- form sections (RescueNet grey bars: "SIGNATURES", "CREW INFORMATION")
+    def _compute_sections(self) -> None:
+        cands: list[tuple[int, float, str]] = []
+        for p in range(self.page_count):
+            page = self.doc[p]
+            box = pymupdf.Rect(page.cropbox)
+            width = box.width or 1.0
+            centre = box.width / 2
+            for ln in self.lines(p):
+                t = _norm_ws(ln.text)
+                if _is_section_header(t) and abs((ln.bbox.x0 + ln.bbox.x1) / 2 - centre) <= 0.12 * width:
+                    cands.append((p, ln.bbox.y0, t))
+        # Page furniture (same caps text at the same height on most pages) is not a section.
+        from collections import Counter
+        counts = Counter((t, round(y / 4)) for _p, y, t in cands)
+        furniture = {k for k, v in counts.items()
+                     if self.page_count >= 3 and v >= max(3, 0.5 * self.page_count)}
+        self._sections = [[] for _ in range(self.page_count)]
+        for p, y, t in cands:
+            if (t, round(y / 4)) not in furniture:
+                self._sections[p].append((y, t))
+        for lst in self._sections:
+            lst.sort()
+        self._section_top = []
+        current = ""
+        for p in range(self.page_count):
+            if p and self.report_of[p] != self.report_of[p - 1]:
+                current = ""  # a new report starts outside any section
+            self._section_top.append(current)
+            if self._sections[p]:
+                current = self._sections[p][-1][1]
+
+    def section_at(self, page: int, y: float) -> str:
+        """Name of the section that contains height ``y`` on ``page`` ('' if none).
+        Sections continue across page breaks within a report."""
+        if self._sections is None:
+            self._compute_sections()
+        current = self._section_top[page]
+        for hy, name in self._sections[page]:
+            if hy <= y:
+                current = name
+            else:
+                break
+        return current
+
+    def drawings(self, page: int) -> list[dict]:
+        if page not in self._drawings:
+            self._drawings[page] = self.doc[page].get_drawings()
+        return self._drawings[page]
 
     # -- reports (e.g. one PCR each) inside the combined PDF
     def set_segmentation(self, seg: Segmentation | None) -> None:
+        self._labels = None
+        self._sections = None
         self.segmentation = seg if seg and seg.enabled and seg.pattern.strip() else None
         self.report_of = [0] * self.page_count
         self.report_keys = []
@@ -332,6 +416,16 @@ def _word_rect(word: list[tuple[str, pymupdf.Rect]]) -> pymupdf.Rect:
     return r
 
 
+def _label_phrase(texts: list[str]) -> tuple[str, ...]:
+    return tuple(t.lower().rstrip(":") for t in texts)
+
+
+def _is_section_header(t: str) -> bool:
+    letters = sum(1 for c in t if c.isalpha())
+    return (4 <= letters and len(t) <= 50 and ":" not in t and t == t.upper()
+            and re.fullmatch(r"[A-Z0-9][A-Z0-9 &/(),.'#-]*", t) is not None)
+
+
 def _is_label_at(texts: list[str], k: int) -> bool:
     """Word ``k`` ends a label: "Phone:" or "Phone" followed by ":" ("Phone :")."""
     return texts[k].endswith(":") or (k + 1 < len(texts) and texts[k + 1].startswith(":"))
@@ -339,7 +433,8 @@ def _is_label_at(texts: list[str], k: int) -> bool:
 
 def _select_words(words: list[list[tuple[str, pymupdf.Rect]]], start_x: float, first_gap: float,
                   rule: SearchRule, pattern: re.Pattern[str], stop_re: re.Pattern[str] | None,
-                  limit: int) -> list[list[tuple[str, pymupdf.Rect]]]:
+                  limit: int, labels: set[tuple[str, ...]] = frozenset()
+                  ) -> list[list[tuple[str, pymupdf.Rect]]]:
     texts = ["".join(c for c, _ in w) for w in words]
     chosen: list[list[tuple[str, pymupdf.Rect]]] = []
     prev_x1 = start_x
@@ -357,6 +452,11 @@ def _select_words(words: list[list[tuple[str, pymupdf.Rect]]], start_x: float, f
         # labels: cutting a value short would leave PHI behind, while taking
         # one extra word of a label only over-redacts.)
         if rule.stop_at_label and (texts[k].startswith(":") or _is_label_at(texts, k)):
+            break
+        # A known multi-word label of this form starts here ("Reason for Transport:").
+        if rule.stop_at_label and labels and any(
+                _is_label_at(texts, j) and _label_phrase(texts[k:j + 1]) in labels
+                for j in range(k, min(k + 5, len(texts)))):
             break
         chosen.append(w)
         prev_x1 = wr.x1
@@ -415,39 +515,95 @@ def _next_words_value(session: RedactionSession, page: int, line: Line, m: re.Ma
                       anchor: pymupdf.Rect, rule: SearchRule,
                       pattern: re.Pattern[str]) -> list[tuple[pymupdf.Rect, str]]:
     stop_re = re.compile(rule.stop_regex, re.IGNORECASE) if rule.stop_regex else None
+    labels = session.known_labels() if rule.stop_at_label else set()
     words = _group_words(_chars_right_of(session, page, anchor, line, m.end()))
-    chosen = _select_words(words, anchor.x1, rule.first_gap, rule, pattern, stop_re, rule.max_words)
+    chosen = _select_words(words, anchor.x1, rule.first_gap, rule, pattern, stop_re, rule.max_words, labels)
+    out = _words_to_hits(chosen, rule) if chosen else []
+    line_h = max(anchor.height, 1.0)
+
+    if rule.until_regex:
+        until = _until_value(session, page, anchor, chosen, rule)
+        if until is not None:
+            out.extend(until)
+            return _join_multiline(out, rule)
     if not chosen:
         return []
-    out = _words_to_hits(chosen, rule)
 
     # Continuation lines: text directly below the value, starting in the same
     # column (multi-line addresses). Stops at a blank line, at text that starts
     # elsewhere, or at the next label.
     col_x = _word_rect(chosen[0]).x0
-    line_h = max(anchor.height, 1.0)
     prev_bottom = max(_word_rect(w).y1 for w in chosen)
     remaining = rule.max_words - len(chosen)
     for _ in range(max(0, rule.extra_lines)):
         if remaining <= 0:
             break
-        chars, bottom = _line_chars_in_band(session, page, prev_bottom - 0.2 * line_h,
-                                            prev_bottom + 0.9 * line_h, col_x - 2)
+        chars, _bottom = _line_chars_in_band(session, page, prev_bottom - 0.2 * line_h,
+                                             prev_bottom + 0.9 * line_h, col_x - 2)
         words = _group_words(chars)
         if not words or abs(_word_rect(words[0]).x0 - col_x) > 4:
             break
         if rule.stop_at_label and any(":" in "".join(c for c, _ in w) for w in words):
             break  # that line is another field ("Location Type : …")
-        more = _select_words(words, _word_rect(words[0]).x0, 0.5, rule, pattern, stop_re, remaining)
+        more = _select_words(words, _word_rect(words[0]).x0, 0.5, rule, pattern, stop_re, remaining, labels)
         if not more:
             break
         out.extend(_words_to_hits(more, rule))
         remaining -= len(more)
         prev_bottom = max(_word_rect(w).y1 for w in more)
+    return _join_multiline(out, rule)
+
+
+def _join_multiline(out: list[tuple[pymupdf.Rect, str]], rule: SearchRule) -> list[tuple[pymupdf.Rect, str]]:
     if len(out) > 1 and not rule.value_regex:
         # Report a multi-line value as one value for spreading/verification.
         joined = " ".join(t for _, t in out)
         out = [(r, joined if i == 0 else t) for i, (r, t) in enumerate(out)]
+    return out
+
+
+def _until_value(session: RedactionSession, page: int, anchor: pymupdf.Rect,
+                 chosen: list[list[tuple[str, pymupdf.Rect]]], rule: SearchRule
+                 ) -> list[tuple[pymupdf.Rect, str]] | None:
+    """Everything below the first value line, in the label's column, down to the
+    field named by ``until_regex`` (e.g. "Scene Grid Locn:"). None if that field
+    is not found close below, so the caller falls back to ``extra_lines``."""
+    until_rx = re.compile(rule.until_regex, re.IGNORECASE)
+    line_h = max(anchor.height, 1.0)
+    limit_y = anchor.y1 + max(12, rule.extra_lines + 2) * 2.5 * line_h
+    stop_y = None
+    for ln in session.lines(page):
+        if (anchor.y1 - 1 <= ln.bbox.y0 <= limit_y and until_rx.search(ln.text)
+                and ln.bbox.x0 < anchor.x1 + 250 and ln.bbox.x1 > anchor.x0 - 60):
+            m = until_rx.search(ln.text)
+            r = ln.span_rect(m.start(), m.end())
+            if r is not None and (stop_y is None or r.y0 < stop_y):
+                stop_y = r.y0
+    if stop_y is None:
+        return None
+    col_x = _word_rect(chosen[0]).x0 if chosen else anchor.x1
+    top = max([_word_rect(w).y1 for w in chosen] + [anchor.y1]) - 0.2 * line_h
+    chars, _ = _line_chars_in_band(session, page, top, stop_y - 0.5, anchor.x0 - 2)
+    # Group into visual lines by vertical centre.
+    rows: list[list[tuple[str, pymupdf.Rect]]] = []
+    for c, b in sorted(chars, key=lambda t: ((t[1].y0 + t[1].y1) / 2, t[1].x0)):
+        cy = (b.y0 + b.y1) / 2
+        if rows and abs(cy - (rows[-1][0][1].y0 + rows[-1][0][1].y1) / 2) <= 0.5 * line_h:
+            rows[-1].append((c, b))
+        else:
+            rows.append([(c, b)])
+    out: list[tuple[pymupdf.Rect, str]] = []
+    gap = max(rule.max_gap, 12.0)
+    for row in rows:
+        words = _group_words(sorted(row, key=lambda t: t[1].x0))
+        if not words or _word_rect(words[0]).x0 > col_x + 30:
+            continue  # nothing in this column on that line (text belongs to another column)
+        run = [words[0]]
+        for w in words[1:]:
+            if _word_rect(w).x0 - _word_rect(run[-1]).x1 > gap:
+                break  # next column
+            run.append(w)
+        out.extend(_words_to_hits(run, rule))
     return out
 
 
@@ -560,67 +716,103 @@ def _cluster_rects(items: list[tuple[pymupdf.Rect, dict]], gap: float) -> list[l
     return groups
 
 
+def _letterhead_keys(session: RedactionSession) -> tuple[set, set]:
+    """Images / drawings that repeat at the same spot on several pages (logos,
+    letterhead such as the Star of Life). They are never signatures."""
+    if getattr(session, "_letterhead", None) is not None:
+        return session._letterhead
+    n = session.page_count
+    need = 3 if n >= 3 else max(2, n)
+    img_pages: dict[tuple, set[int]] = {}
+    drw_pages: dict[tuple, set[int]] = {}
+    for p in range(n):
+        for info in session.page(p).get_image_info(hashes=True):
+            key = (info.get("digest"), tuple(round(v / 2) for v in info["bbox"]))
+            img_pages.setdefault(key, set()).add(p)
+        for grp in _stroke_groups(session, p):
+            key = tuple(round(v / 2) for v in grp[0])
+            drw_pages.setdefault(key, set()).add(p)
+    session._letterhead = ({k for k, v in img_pages.items() if n >= 2 and len(v) >= need},
+                           {k for k, v in drw_pages.items() if n >= 2 and len(v) >= need})
+    return session._letterhead
+
+
+def _stroke_groups(session: RedactionSession, p: int) -> list[tuple[pymupdf.Rect, pymupdf.Rect, float]]:
+    """Clusters of hand-drawn strokes on a page: (tight bounds, full extent, stroke padding)."""
+    strokes = [(pymupdf.Rect(path["rect"]), path) for path in session.drawings(p)
+               if _looks_handwritten(path)]
+    out = []
+    for group in _cluster_rects(strokes, 15.0):
+        tight, extent, pad = pymupdf.Rect(), pymupdf.Rect(), 0.0
+        for r, path in group:
+            tight |= r
+            extent |= _path_extent(path)
+            # MuPDF only deletes a stroked path whose worst-case outline
+            # (miter limit 10 x line width) is fully inside the box.
+            pad = max(pad, 10.0 * (path.get("width") or 1.0))
+        out.append((tight, extent, pad))
+    return out
+
+
 def _image_hits(session: RedactionSession, rule: ImageRule) -> list[Hit]:
-    """Signatures: images and pen strokes near a label. Each one is attributed to
-    its nearest label; if that label matches ``keep_near`` (e.g. "Crew
-    Signature") the hit is produced with ``default_off`` so it is kept unless
-    the user ticks it."""
+    """Signatures: images and hand-drawn strokes.
+
+    mode "sections": everything inside form sections whose header matches
+    ``rule.sections`` (e.g. SIGNATURES, HIPAA, REFUSAL) is redacted, wherever it
+    sits and whoever signed; sections continue across page breaks. Items
+    elsewhere (crew section, ECG strips…) are listed but kept.
+
+    mode "near_label": items within ``distance`` of a label matching
+    ``rule.pattern``; each belongs to its nearest label and is kept if that
+    label matches ``keep_near``.
+
+    Logos/letterhead repeated on several pages are always ignored.
+    """
     try:
         pattern = rule.compiled()
         keep_rx = re.compile(rule.keep_near, re.IGNORECASE) if rule.keep_near.strip() else None
+        sec_rx = re.compile(rule.sections, re.IGNORECASE) if rule.sections.strip() else None
     except re.error:
         return []
+    img_lh, drw_lh = _letterhead_keys(session)
     hits: list[Hit] = []
     for p in session.scope_pages(rule.scope):
-        labels = _signature_labels(session, p, pattern)
-        if not labels:
-            continue
         page = session.page(p)
         page_area = abs(pymupdf.Rect(page.cropbox).get_area()) or 1.0
 
-        def classify(r: pymupdf.Rect) -> tuple[bool, str] | None:
-            dist, ctx = min((_rect_distance(r, lr), c) for lr, c in labels)
-            if dist > rule.distance:
-                return None
-            m = keep_rx.search(ctx) if keep_rx else None
-            return (True, m.group(0)) if m else (False, "")
-
+        items: list[tuple[pymupdf.Rect, pymupdf.Rect, str]] = []  # (where, box to redact, kind)
         if rule.include_images:
-            for info in page.get_image_info():
+            for info in page.get_image_info(hashes=True):
                 r = pymupdf.Rect(info["bbox"])
-                if r.is_empty or r.get_area() > 0.5 * page_area:  # skip full-page backgrounds
+                if r.is_empty or r.get_area() > 0.5 * page_area:  # full-page backgrounds
                     continue
-                c = classify(r)
-                if c is None:
+                if (info.get("digest"), tuple(round(v / 2) for v in info["bbox"])) in img_lh:
                     continue
-                keep, why = c
-                hits.append(Hit(p, tuple(_pad(r, rule.padding)), rule.id, rule.name,
-                                f"[image, kept: {why.lower()}]" if keep else "[image]", "image",
-                                default_off=keep))
+                items.append((r, _pad(r, rule.padding), "image"))
         if rule.include_drawings:
-            strokes = [(pymupdf.Rect(path["rect"]), path) for path in page.get_drawings()
-                       if _looks_handwritten(path)]
-            strokes = [s_ for s_ in strokes
-                       if min(_rect_distance(s_[0], lr) for lr, _c in labels) <= rule.distance]
-            for group in _cluster_rects(strokes, 15.0):
-                extent = pymupdf.Rect()
-                stroke_pad = 0.0
-                for _r, path in group:
-                    extent |= _path_extent(path)
-                    # MuPDF only deletes a stroked path whose worst-case outline
-                    # (miter limit 10 x line width) is fully inside the box.
-                    stroke_pad = max(stroke_pad, 10.0 * (path.get("width") or 1.0))
-                tight = pymupdf.Rect()
-                for r, _path in group:
-                    tight |= r
-                c = classify(tight)
-                if c is None:
+            for tight, extent, pad in _stroke_groups(session, p):
+                if tuple(round(v / 2) for v in tight) in drw_lh:
                     continue
-                keep, why = c
-                hits.append(Hit(p, tuple(_pad(extent, max(rule.padding, stroke_pad) + 1)),
-                                rule.id, rule.name,
-                                f"[drawn signature, kept: {why.lower()}]" if keep else "[drawn signature]",
-                                "image", default_off=keep))
+                items.append((tight, _pad(extent, max(rule.padding, pad) + 1), "drawn signature"))
+
+        if rule.mode == "sections":
+            for where, box, kind in items:
+                sec = session.section_at(p, (where.y0 + where.y1) / 2)
+                inside = bool(sec and sec_rx and sec_rx.search(sec))
+                text = f"[{kind}]" if inside else f"[{kind}, kept: in {sec or 'no section'}]"
+                hits.append(Hit(p, tuple(box), rule.id, rule.name, text, "image", default_off=not inside))
+            continue
+
+        labels = _signature_labels(session, p, pattern)
+        if not labels:
+            continue
+        for where, box, kind in items:
+            dist, ctx = min((_rect_distance(where, lr), c) for lr, c in labels)
+            if dist > rule.distance:
+                continue
+            m = keep_rx.search(ctx) if keep_rx else None
+            text = f"[{kind}, kept: {m.group(0).lower()}]" if m else f"[{kind}]"
+            hits.append(Hit(p, tuple(box), rule.id, rule.name, text, "image", default_off=bool(m)))
     return hits
 
 
@@ -644,17 +836,36 @@ def _path_extent(path: dict) -> pymupdf.Rect:
 
 
 def _looks_handwritten(path: dict) -> bool:
-    """Curves or several slanted strokes (signatures), not boxes, rules or underlines."""
+    """Signature-like ink: curves or slanted strokes, not boxes, bars or rules.
+
+    Rectangles, and paths made mostly of long horizontal/vertical edges (table
+    borders, rounded section bars), are excluded. A signature that happens to
+    share a path with its underline still counts.
+    """
     items = path.get("items", [])
-    if any(it[0] == "c" for it in items):
-        return True
-    slanted = 0
+    if not items or any(it[0] in ("re", "qu") for it in items):
+        return False
+    axis_len = ink_len = 0.0
+    curves = slanted = 0
     for it in items:
-        if it[0] == "l":
-            a, b = it[1], it[2]
-            if abs(a.x - b.x) > 0.5 and abs(a.y - b.y) > 0.5:
+        pts = [v for v in it[1:] if isinstance(v, pymupdf.Point)]
+        length = sum(abs(b - a) for a, b in zip(pts, pts[1:]))
+        if it[0] == "c":
+            curves += 1
+            ink_len += length
+        elif it[0] == "l":
+            a, b = pts[0], pts[-1]
+            if abs(a.x - b.x) < 0.5 or abs(a.y - b.y) < 0.5:
+                if length >= 20:
+                    axis_len += length
+                else:
+                    ink_len += length
+            else:
                 slanted += 1
-    return slanted >= 3
+                ink_len += length
+    if axis_len > ink_len:
+        return False
+    return curves >= 1 or slanted >= 3
 
 
 def _find_on_page(session: RedactionSession, p: int, pattern: re.Pattern[str]):

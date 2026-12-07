@@ -96,6 +96,8 @@ class SearchRule:
     stop_regex: str = ""  # stop at a word matching this regex (e.g. ^Age)
     value_regex: str = ""  # only redact the part of the value matching this regex
     extra_lines: int = 0  # value may continue on up to N following lines (addresses)
+    # The value continues on the lines below until this field (regex), e.g. "Scene Grid".
+    until_regex: str = ""
     # box options (right_box / below_box / offset_box)
     dx: float = 0.0
     dy: float = 0.0
@@ -135,6 +137,10 @@ class ImageRule:
 
     pattern: str = r"signature"
     name: str = "Signatures (images & drawings near text)"
+    # "near_label": near a label matching ``pattern``.
+    # "sections": inside form sections whose header matches ``sections``.
+    mode: str = "near_label"
+    sections: str = ""
     regex: bool = True
     case_sensitive: bool = False
     distance: float = 72.0  # how far from the label to look (pt)
@@ -152,6 +158,8 @@ class ImageRule:
     def describe(self) -> str:
         what = " & ".join(w for w, on in (("images", self.include_images),
                                           ("drawings", self.include_drawings)) if on) or "nothing"
+        if self.mode == "sections":
+            return f"{what} in sections “{self.sections}” on {self.scope.describe()}"
         keep = f", keeping those labelled “{self.keep_near}”" if self.keep_near else ""
         return f"{what} within {self.distance:.0f} pt of “{self.pattern}”{keep} on {self.scope.describe()}"
 
@@ -159,6 +167,8 @@ class ImageRule:
         return SearchRule(pattern=self.pattern, regex=self.regex,
                           case_sensitive=self.case_sensitive).compiled()
 
+
+SIGNATURE_SECTIONS_REGEX = r"SIGNATURE|HIPAA|REFUSAL|CONSENT|AUTHORI[SZ]|RELEASE|VALUABLES|BELONGINGS"
 
 CREW_REGEX = r"\b(?:crew|medic|paramedic|emt|aemt|provider|attendant|driver|partner|technician)\b"
 
@@ -301,6 +311,7 @@ def zoll_rescuenet_rules() -> list[Rule]:
             name="Patient name (Name :)",
             pattern=_BARE + r"Name\s*:", regex=True, target="next_words",
             max_words=6, spread=True, spread_parts=True, parts_scope="report",
+            stop_regex=r"^(?:Reason|DOB|Age|Sex|Gender|Weight|Race|MRN|SSN|Phone)\b",
         ),
         SearchRule(
             name="Date of birth (DOB :), keeps age",
@@ -316,11 +327,17 @@ def zoll_rescuenet_rules() -> list[Rule]:
             pattern=r"\bPhone\s*:", regex=True, target="next_words", max_words=5, spread=True,
         ),
         SearchRule(
-            name="Dispatch address (Location:)",
+            name="Dispatch address (Location: … until Scene Grid Locn:)",
             pattern=r"\bLocation\s*:", regex=True, target="next_words",
-            max_words=20, extra_lines=2, spread=True,
+            max_words=40, max_gap=12.0, extra_lines=6, until_regex=r"Scene\s*Grid", spread=True,
         ),
-        ImageRule(name="Patient signatures (crew signatures kept)", keep_near=CREW_REGEX),
+        SearchRule(
+            name="Signer address (Address1: / Address2:)",
+            pattern=r"\bAddress\s*\d?\s*:", regex=True, target="next_words",
+            max_words=20, max_gap=12.0, spread=True,
+        ),
+        ImageRule(name="Signatures in SIGNATURES / HIPAA / refusal sections (crew section kept)",
+                  mode="sections", sections=SIGNATURE_SECTIONS_REGEX),
         preset_ssn(),
         preset_phone(),
     ]
