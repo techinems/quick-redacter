@@ -55,6 +55,7 @@ class MainWindow(QMainWindow):
         self.segmentation: Segmentation | None = None
         self.hits: list[Hit] = []
         self.excluded: set[str] = set()
+        self._seen_keys: set[str] = set()
         self.find_results: list[tuple[int, pymupdf.Rect, str]] = []
         self.page_index = 0
         self.zoom = 1.25
@@ -380,6 +381,7 @@ class MainWindow(QMainWindow):
         self.session = None
         self.hits = []
         self.excluded.clear()
+        self._seen_keys.clear()
         self.find_results = []
         self.find_list.clear()
         self.thumbs.clear()
@@ -503,13 +505,13 @@ class MainWindow(QMainWindow):
     # ================================================================ rules
     def _rule_tester(self, rule: SearchRule | ImageRule):
         if not self.session:
-            return 0, 0, []
+            return 0, 0, [], 0
         hs = find_hits(self.session, [rule])
         samples: list[str] = []
         for h in hs:
             if h.source == "search" and h.text and h.text not in samples:
                 samples.append(h.text)
-        return len(hs), len({h.page for h in hs}), samples
+        return len(hs), len({h.page for h in hs}), samples, sum(1 for h in hs if h.default_off)
 
     def _refresh_rules_list(self):
         self.rule_list.blockSignals(True)
@@ -728,6 +730,10 @@ class MainWindow(QMainWindow):
         self._update_seg_label()
         valid = {h.key for h in self.hits}
         self.excluded &= valid
+        # Hits a rule keeps by default (crew signatures) start unticked the
+        # first time they appear; after that the user's choice sticks.
+        self.excluded |= {h.key for h in self.hits if h.default_off and h.key not in self._seen_keys}
+        self._seen_keys = valid
         self._refresh_review_filter()
         self._refresh_review()
         self._update_thumb_labels()

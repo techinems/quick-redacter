@@ -16,7 +16,10 @@ An offline desktop app (macOS first; it also runs anywhere Python and Qt run) fo
   an ID on every page, such as the footer UUID in ZOLL RescueNet exports. Page numbers
   can't be used, because "Page X of Y" counts across the whole document.
 * **Signatures.** Signature images, and signatures drawn as vector ink, near a
-  "Signature" label are removed. Boxes, table borders and signature lines are left alone.
+  "Signature" label are removed. Each signature is matched to its nearest label, and
+  ones labelled for the crew (Crew, Medic, Paramedic, EMT…) are kept. Kept signatures
+  are still listed, unticked, in Review. Boxes, table borders and signature lines are
+  left alone.
 * **Page-by-page preview.** Pending boxes are drawn over each page. **Show Result** (R)
   renders the page exactly as it will be saved.
 * **Review list.** Every match is listed. Untick one, or click its box on the page, to
@@ -53,7 +56,7 @@ The RescueNet rule set is loaded automatically on first launch. You can also add
 | `DOB :` | Redacts only the date; `Age :` stays. The date is removed everywhere else too. |
 | `SSN :`, `Phone :` | Redacts the value after the label and every other occurrence, such as a callback number in the narrative. As a safety net, any SSN- or phone-shaped number anywhere is also redacted. |
 | `Location:` | The dispatch address, including up to two continuation lines in the same column. It's also removed anywhere else it appears. |
-| Signatures | Images and pen strokes within 1 inch of any "Signature" label. This currently includes crew signatures. |
+| Signatures | Patient signatures (images and pen strokes within 1 inch of a "Signature" label) are removed. Each signature is matched to its nearest label. Crew signatures (nearest label mentions Crew/Medic/Paramedic/EMT/Provider/Attendant/Driver/Partner) are kept but listed unticked in Review. Any other signature label (e.g. receiving nurse, authorized representative) is redacted. |
 | Report boundaries | The PCR's UUID in the bottom 20 % of each page. The Rules tab shows how many PCRs were detected, and each page thumbnail shows its PCR number. |
 
 Labels are matched case-insensitively and with or without a space before the colon.

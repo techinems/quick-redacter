@@ -138,6 +138,9 @@ class ImageRule:
     regex: bool = True
     case_sensitive: bool = False
     distance: float = 72.0  # how far from the label to look (pt)
+    # Keep (don't redact) signatures whose nearest label also matches this, e.g.
+    # "Crew Signature". Kept ones are still listed (unticked) for review.
+    keep_near: str = ""
     include_images: bool = True
     include_drawings: bool = True
     padding: float = 1.0
@@ -149,12 +152,15 @@ class ImageRule:
     def describe(self) -> str:
         what = " & ".join(w for w, on in (("images", self.include_images),
                                           ("drawings", self.include_drawings)) if on) or "nothing"
-        return f"{what} within {self.distance:.0f} pt of “{self.pattern}” on {self.scope.describe()}"
+        keep = f", keeping those labelled “{self.keep_near}”" if self.keep_near else ""
+        return f"{what} within {self.distance:.0f} pt of “{self.pattern}”{keep} on {self.scope.describe()}"
 
     def compiled(self) -> re.Pattern[str]:
         return SearchRule(pattern=self.pattern, regex=self.regex,
                           case_sensitive=self.case_sensitive).compiled()
 
+
+CREW_REGEX = r"\b(?:crew|medic|paramedic|emt|aemt|provider|attendant|driver|partner|technician)\b"
 
 UUID_REGEX = r"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b"
 
@@ -314,7 +320,7 @@ def zoll_rescuenet_rules() -> list[Rule]:
             pattern=r"\bLocation\s*:", regex=True, target="next_words",
             max_words=20, extra_lines=2, spread=True,
         ),
-        ImageRule(name="Signatures (near “Signature”)"),
+        ImageRule(name="Patient signatures (crew signatures kept)", keep_near=CREW_REGEX),
         preset_ssn(),
         preset_phone(),
     ]

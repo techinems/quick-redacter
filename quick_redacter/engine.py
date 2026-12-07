@@ -76,6 +76,9 @@ class Hit:
     spread_terms: tuple[str, ...] = ()  # spread across the whole document
     local_terms: tuple[str, ...] = ()  # spread only within ``report_pages``
     report_pages: tuple[int, ...] = ()
+    # Found but kept by default (e.g. crew signatures); listed for review so the
+    # user can still choose to redact it.
+    default_off: bool = False
 
     @property
     def key(self) -> str:
@@ -522,43 +525,108 @@ def _term_regex(terms: Iterable[str]) -> re.Pattern[str] | None:
                       re.IGNORECASE)
 
 
+def _rect_distance(a: pymupdf.Rect, b: pymupdf.Rect) -> float:
+    dx = max(0.0, a.x0 - b.x1, b.x0 - a.x1)
+    dy = max(0.0, a.y0 - b.y1, b.y0 - a.y1)
+    return (dx * dx + dy * dy) ** 0.5
+
+
+def _signature_labels(session: RedactionSession, p: int, pattern: re.Pattern[str]
+                      ) -> list[tuple[pymupdf.Rect, str]]:
+    """Each label match with its surrounding words (up to the neighbouring match)."""
+    out = []
+    for line in session.lines(p):
+        ms = [m for m in pattern.finditer(line.text) if m.end() > m.start()]
+        for i, m in enumerate(ms):
+            r = line.span_rect(m.start(), m.end())
+            if r is None:
+                continue
+            lo = max(ms[i - 1].end() if i else 0, m.start() - 30)
+            hi = min(ms[i + 1].start() if i + 1 < len(ms) else len(line.text), m.end() + 30)
+            out.append((r, line.text[lo:hi]))
+    return out
+
+
+def _cluster_rects(items: list[tuple[pymupdf.Rect, dict]], gap: float) -> list[list[tuple[pymupdf.Rect, dict]]]:
+    """Group strokes that lie within ``gap`` of each other (one group per signature)."""
+    groups: list[list[tuple[pymupdf.Rect, dict]]] = []
+    for it in items:
+        merged = [g for g in groups if any(_rect_distance(it[0], o[0]) <= gap for o in g)]
+        new = [it]
+        for g in merged:
+            new.extend(g)
+            groups.remove(g)
+        groups.append(new)
+    return groups
+
+
 def _image_hits(session: RedactionSession, rule: ImageRule) -> list[Hit]:
+    """Signatures: images and pen strokes near a label. Each one is attributed to
+    its nearest label; if that label matches ``keep_near`` (e.g. "Crew
+    Signature") the hit is produced with ``default_off`` so it is kept unless
+    the user ticks it."""
     try:
         pattern = rule.compiled()
+        keep_rx = re.compile(rule.keep_near, re.IGNORECASE) if rule.keep_near.strip() else None
     except re.error:
         return []
     hits: list[Hit] = []
     for p in session.scope_pages(rule.scope):
-        anchors = [r for _i, r, _t in _find_on_page(session, p, pattern)]
-        if not anchors:
+        labels = _signature_labels(session, p, pattern)
+        if not labels:
             continue
         page = session.page(p)
         page_area = abs(pymupdf.Rect(page.cropbox).get_area()) or 1.0
-        zones = [_pad(a, rule.distance) for a in anchors]
+
+        def classify(r: pymupdf.Rect) -> tuple[bool, str] | None:
+            dist, ctx = min((_rect_distance(r, lr), c) for lr, c in labels)
+            if dist > rule.distance:
+                return None
+            m = keep_rx.search(ctx) if keep_rx else None
+            return (True, m.group(0)) if m else (False, "")
+
         if rule.include_images:
             for info in page.get_image_info():
                 r = pymupdf.Rect(info["bbox"])
                 if r.is_empty or r.get_area() > 0.5 * page_area:  # skip full-page backgrounds
                     continue
-                if any(r.intersects(z) for z in zones):
-                    hits.append(Hit(p, tuple(_pad(r, rule.padding)), rule.id, rule.name,
-                                    "[image]", "image"))
+                c = classify(r)
+                if c is None:
+                    continue
+                keep, why = c
+                hits.append(Hit(p, tuple(_pad(r, rule.padding)), rule.id, rule.name,
+                                f"[image, kept: {why.lower()}]" if keep else "[image]", "image",
+                                default_off=keep))
         if rule.include_drawings:
-            for z in zones:
-                cluster = pymupdf.Rect()
+            strokes = [(pymupdf.Rect(path["rect"]), path) for path in page.get_drawings()
+                       if _looks_handwritten(path)]
+            strokes = [s_ for s_ in strokes
+                       if min(_rect_distance(s_[0], lr) for lr, _c in labels) <= rule.distance]
+            for group in _cluster_rects(strokes, 15.0):
+                extent = pymupdf.Rect()
                 stroke_pad = 0.0
-                for path in page.get_drawings():
-                    r = pymupdf.Rect(path["rect"])
-                    if not r.intersects(z) or not _looks_handwritten(path):
-                        continue
-                    cluster |= _path_extent(path)
+                for _r, path in group:
+                    extent |= _path_extent(path)
                     # MuPDF only deletes a stroked path whose worst-case outline
                     # (miter limit 10 x line width) is fully inside the box.
                     stroke_pad = max(stroke_pad, 10.0 * (path.get("width") or 1.0))
-                if not cluster.is_empty:
-                    hits.append(Hit(p, tuple(_pad(cluster, max(rule.padding, stroke_pad) + 1)),
-                                    rule.id, rule.name, "[drawn signature]", "image"))
+                tight = pymupdf.Rect()
+                for r, _path in group:
+                    tight |= r
+                c = classify(tight)
+                if c is None:
+                    continue
+                keep, why = c
+                hits.append(Hit(p, tuple(_pad(extent, max(rule.padding, stroke_pad) + 1)),
+                                rule.id, rule.name,
+                                f"[drawn signature, kept: {why.lower()}]" if keep else "[drawn signature]",
+                                "image", default_off=keep))
     return hits
+
+
+def active_hits(hits: Iterable[Hit]) -> list[Hit]:
+    """Hits that are redacted unless the user unticks them."""
+    return [h for h in hits if not h.default_off]
 
 
 def _path_extent(path: dict) -> pymupdf.Rect:

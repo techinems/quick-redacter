@@ -13,7 +13,7 @@ from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QDialogButtonBox, 
                                QPlainTextEdit, QPushButton, QSpinBox, QStackedWidget,
                                QVBoxLayout, QWidget)
 
-from ..rules import (DATE_REGEX, SCOPE_LABELS, TARGET_LABELS, UUID_REGEX, AreaRule, ImageRule,
+from ..rules import (CREW_REGEX, DATE_REGEX, SCOPE_LABELS, TARGET_LABELS, UUID_REGEX, AreaRule, ImageRule,
                      PageScope, SearchRule, Segmentation)
 
 
@@ -268,7 +268,7 @@ class SearchRuleDialog(QDialog):
             return
         if not self._tester:
             return
-        hits, pages, samples = self._tester(self.rule())
+        hits, pages, samples, _kept = self._tester(self.rule())
         s = ", ".join(f"“{x}”" for x in samples[:8])
         self.result.setText(f"<b>{hits}</b> redaction(s) on <b>{pages}</b> page(s)." +
                             (f"<br>Found: {s}{' …' if len(samples) > 8 else ''}" if s else ""))
@@ -319,6 +319,10 @@ class ImageRuleDialog(QDialog):
         self.regex = QCheckBox("Regular expression")
         self.regex.setChecked(rule.regex)
         self.distance = _dspin(rule.distance, 0, 1000)
+        self.keep_near = QLineEdit(rule.keep_near)
+        self.keep_near.setPlaceholderText("regex, e.g. crew|medic|emt (empty = redact all)")
+        crew_btn = QPushButton("Crew")
+        crew_btn.clicked.connect(lambda: self.keep_near.setText(CREW_REGEX))
         self.images = QCheckBox("Images (scanned/captured signatures, photos)")
         self.images.setChecked(rule.include_images)
         self.drawings = QCheckBox("Hand-drawn strokes (signatures captured as vector ink)")
@@ -332,11 +336,16 @@ class ImageRuleDialog(QDialog):
         prow.addWidget(self.regex)
         form.addRow("Near text", prow)
         form.addRow("Within", self.distance)
+        krow = QHBoxLayout()
+        krow.addWidget(self.keep_near, 1)
+        krow.addWidget(crew_btn)
+        form.addRow("Keep if nearest label has", krow)
         form.addRow("", self.images)
         form.addRow("", self.drawings)
         form.addRow("Pages", self.scope)
-        hint = QLabel("Boxes, table borders, underlines and full-page backgrounds are left alone. "
-                      "Use e.g. “Patient Signature” to keep crew signatures.")
+        hint = QLabel("Each signature belongs to its nearest label. Kept signatures are still listed "
+                      "(unticked) in Review so you can check them. Boxes, table borders, underlines and "
+                      "full-page backgrounds are left alone.")
         hint.setWordWrap(True)
         hint.setStyleSheet("color: gray")
         bb = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
@@ -351,14 +360,21 @@ class ImageRuleDialog(QDialog):
         self._timer.timeout.connect(self._test)
         self.pattern.textChanged.connect(self._timer.start)
         self.distance.valueChanged.connect(self._timer.start)
+        self.keep_near.textChanged.connect(self._timer.start)
         for w in (self.regex, self.images, self.drawings):
             w.toggled.connect(self._timer.start)
         self._timer.start()
 
     def _test(self):
         if self._tester:
-            n, pages, _ = self._tester(self.rule())
-            self.result.setText(f"<b>{n}</b> image/signature box(es) on <b>{pages}</b> page(s).")
+            try:
+                re.compile(self.keep_near.text())
+            except re.error as e:
+                self.result.setText(f"<span style='color:#c0392b'>Keep: invalid regex ({e})</span>")
+                return
+            n, pages, _, kept = self._tester(self.rule())
+            self.result.setText(f"<b>{n - kept}</b> signature/image box(es) to redact on <b>{pages}</b> "
+                                f"page(s); <b>{kept}</b> kept.")
 
     def rule(self) -> ImageRule:
         r = copy.deepcopy(self._rule)
@@ -366,6 +382,7 @@ class ImageRuleDialog(QDialog):
         r.pattern = self.pattern.text().strip()
         r.regex = self.regex.isChecked()
         r.distance = self.distance.value()
+        r.keep_near = self.keep_near.text().strip()
         r.include_images = self.images.isChecked()
         r.include_drawings = self.drawings.isChecked()
         r.scope = self.scope.scope()

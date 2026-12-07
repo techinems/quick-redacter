@@ -67,6 +67,12 @@ def test_rescuenet_flow_and_dialogs(app, tmp_path, monkeypatch):
     assert "3 report" in w.seg_label.text()
     assert "PCR 3" in w.thumbs.item(6).text()
     assert any(h.source == "image" for h in w.hits)
+    crew = [h for h in w.hits if h.default_off]
+    assert crew and all(h.key in w.excluded for h in crew)  # kept unless ticked
+    w._toggle_hit(crew[0].key)  # the user can still choose to redact one
+    assert crew[0].key not in w.excluded
+    w.recompute()
+    assert crew[0].key not in w.excluded  # and that choice survives a recompute
     # dialogs build and round-trip their rules
     sr = next(r for r in w.rules if isinstance(r, SearchRule) and r.extra_lines)
     assert SearchRuleDialog(sr, w._rule_tester, w).rule().extra_lines == sr.extra_lines
@@ -77,6 +83,7 @@ def test_rescuenet_flow_and_dialogs(app, tmp_path, monkeypatch):
     sd = SegmentationDialog(w.segmentation, None, w)
     assert sd.segmentation() == w.segmentation
     out = tmp_path / "out.pdf"
-    write_redacted(w.session, w.hits, str(out))
-    assert verify_output(str(out), w.hits).ok
+    enabled = [h for h in w.hits if h.key not in w.excluded]
+    write_redacted(w.session, enabled, str(out))
+    assert verify_output(str(out), enabled, [h for h in w.hits if h.key in w.excluded]).ok
     w.close()
