@@ -18,9 +18,11 @@ from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDockWidget, 
 from .. import APP_NAME, __version__
 from ..engine import (Hit, OutputOptions, PasswordRequired, RedactionSession, find_hits,
                       redacted_page_preview, verify_output, write_redacted)
-from ..rules import (PRESETS, AreaRule, PageScope, Rule, SearchRule, load_template,
-                     preset_dob, preset_patient_name, save_template)
-from .dialogs import AreaRuleDialog, ReportDialog, SaveOptionsDialog, SearchRuleDialog
+from ..rules import (PRESETS, AreaRule, ImageRule, PageScope, Rule, SearchRule, Segmentation,
+                     load_template_full, preset_dob, preset_patient_name, save_template,
+                     zoll_rescuenet_rules, zoll_rescuenet_segmentation)
+from .dialogs import (AreaRuleDialog, ImageRuleDialog, ReportDialog, SaveOptionsDialog,
+                      SearchRuleDialog, SegmentationDialog)
 from .page_view import Overlay, PageView
 
 
@@ -50,6 +52,7 @@ class MainWindow(QMainWindow):
 
         self.session: RedactionSession | None = None
         self.rules: list[Rule] = []
+        self.segmentation: Segmentation | None = None
         self.hits: list[Hit] = []
         self.excluded: set[str] = set()
         self.find_results: list[tuple[int, pymupdf.Rect, str]] = []
@@ -75,9 +78,12 @@ class MainWindow(QMainWindow):
 
         if default_template_path().exists():
             try:
-                self.rules = load_template(str(default_template_path()))
+                self.rules, self.segmentation = load_template_full(str(default_template_path()))
             except Exception:
-                self.rules = []
+                self.rules, self.segmentation = [], None
+        else:
+            # First run: start with the ZOLL RescueNet rule set.
+            self.rules, self.segmentation = zoll_rescuenet_rules(), zoll_rescuenet_segmentation()
         self._refresh_rules_list()
         self._update_enabled()
 
@@ -142,7 +148,11 @@ class MainWindow(QMainWindow):
         fm.addAction(act("Close PDF", self.close_document, QKeySequence.Close))
         rm = m.addMenu("Rules")
         rm.addAction(act("Add Search Rule…", self.add_search_rule, "Ctrl+Shift+F"))
+        rm.addAction(act("Add ZOLL RescueNet Rules (name, DOB, SSN, phone, location, signatures)",
+                         self.add_rescuenet_rules))
         rm.addAction(act("Add EMS Starter Rules (patient name + DOB)", self.add_starter_rules))
+        rm.addAction(act("Add Signature Rule…", self.add_image_rule))
+        rm.addAction(act("Report Boundaries…", self.edit_segmentation))
         pm = rm.addMenu("Add Preset")
         for name, factory in PRESETS.items():
             pm.addAction(act(name, lambda _=False, f=factory: self._add_rule(f())))
@@ -186,7 +196,9 @@ class MainWindow(QMainWindow):
         menu = QMenu(add)
         menu.addAction("Search rule…", self.add_search_rule)
         menu.addAction("Area box (draw on page)", lambda: self.a_draw.setChecked(True) or self._toggle_draw())
+        menu.addAction("Signatures / images near text…", self.add_image_rule)
         menu.addSeparator()
+        menu.addAction("ZOLL RescueNet rule set", self.add_rescuenet_rules)
         menu.addAction("EMS starter rules (patient name + DOB)", self.add_starter_rules)
         for name, factory in PRESETS.items():
             menu.addAction(name, lambda f=factory: self._add_rule(f()))
@@ -197,6 +209,14 @@ class MainWindow(QMainWindow):
             b.clicked.connect(slot)
             row.addWidget(b)
         rl.addLayout(row)
+        seg_row = QHBoxLayout()
+        self.seg_label = QLabel()
+        self.seg_label.setWordWrap(True)
+        seg_btn = QPushButton("Report Boundaries…")
+        seg_btn.clicked.connect(self.edit_segmentation)
+        seg_row.addWidget(self.seg_label, 1)
+        seg_row.addWidget(seg_btn)
+        rl.addLayout(seg_row)
         tip = QLabel("Tip: tick/untick a rule to switch it on or off. Save your rules as a template "
                      "(Rules menu) to reuse them for the same report layout.")
         tip.setWordWrap(True)
@@ -328,6 +348,7 @@ class MainWindow(QMainWindow):
                     QApplication.restoreOverrideCursor()
         self.close_document()
         self.session = session
+        session.set_segmentation(self.segmentation)
         self.setWindowTitle(f"{APP_NAME} — {os.path.basename(path)}")
         self.page_spin.blockSignals(True)
         self.page_spin.setMaximum(session.page_count)
@@ -474,11 +495,13 @@ class MainWindow(QMainWindow):
         for i in range(self.thumbs.count()):
             n = counts.get(i, 0)
             it = self.thumbs.item(i)
-            it.setText(f"{i + 1}" + (f"  ·  {n} ■" if n else ""))
+            rep_txt = (f"  ·  PCR {self.session.report_of[i] + 1}"
+                       if self.session and self.session.segmentation and self.session.report_keys else "")
+            it.setText(f"{i + 1}{rep_txt}" + (f"  ·  {n} ■" if n else ""))
             it.setForeground(QColor(200, 40, 40) if n else QColor(128, 128, 128))
 
     # ================================================================ rules
-    def _rule_tester(self, rule: SearchRule):
+    def _rule_tester(self, rule: SearchRule | ImageRule):
         if not self.session:
             return 0, 0, []
         hs = find_hits(self.session, [rule])
@@ -498,6 +521,44 @@ class MainWindow(QMainWindow):
             it.setData(Qt.UserRole, r.id)
             self.rule_list.addItem(it)
         self.rule_list.blockSignals(False)
+        self._update_seg_label()
+
+    def _update_seg_label(self):
+        seg = self.segmentation
+        if not seg or not seg.enabled:
+            text = "Report boundaries: off (whole PDF treated as one report)"
+        elif self.session:
+            text = f"Report boundaries: {self.session.report_count} report(s) detected"
+        else:
+            text = "Report boundaries: on"
+        self.seg_label.setText(text)
+
+    def edit_segmentation(self):
+        def tester(seg: Segmentation) -> str:
+            if not self.session:
+                return "Open a PDF to see how many reports are detected."
+            old = self.session.segmentation
+            self.session.set_segmentation(seg)
+            n, keys, of = self.session.report_count, len(self.session.report_keys), list(self.session.report_of)
+            self.session.set_segmentation(old)
+            if not seg.enabled:
+                return "Off: the whole PDF is treated as one report."
+            if keys == 0:
+                return "<span style='color:#c0392b'>No report IDs found on any page.</span>"
+            sizes = [of.count(i) for i in range(n)]
+            return (f"<b>{n}</b> report(s) detected; pages per report: "
+                    + ", ".join(map(str, sizes[:30])) + (" …" if len(sizes) > 30 else ""))
+
+        dlg = SegmentationDialog(self.segmentation, tester, self)
+        if dlg.exec():
+            self.set_segmentation(dlg.segmentation())
+
+    def set_segmentation(self, seg: Segmentation | None):
+        self.segmentation = seg
+        if self.session:
+            self.session.set_segmentation(seg)
+        self._update_seg_label()
+        self.recompute()
 
     def _rule_item_changed(self, item: QListWidgetItem):
         rid = item.data(Qt.UserRole)
@@ -527,6 +588,20 @@ class MainWindow(QMainWindow):
     def add_search_rule(self):
         self._add_rule(SearchRule(pattern="", name=""), edit=True)
 
+    def add_image_rule(self):
+        dlg = ImageRuleDialog(ImageRule(), self._rule_tester, self)
+        if dlg.exec():
+            self._add_rule(dlg.rule())
+
+    def add_rescuenet_rules(self):
+        self.segmentation = zoll_rescuenet_segmentation()
+        if self.session:
+            self.session.set_segmentation(self.segmentation)
+        self.rules.extend(zoll_rescuenet_rules())
+        self._refresh_rules_list()
+        self.recompute()
+        self.side_tabs.setCurrentIndex(1)
+
     def add_starter_rules(self):
         self._add_rule(preset_patient_name())
         self._add_rule(preset_dob())
@@ -538,6 +613,8 @@ class MainWindow(QMainWindow):
             return
         if isinstance(r, SearchRule):
             dlg = SearchRuleDialog(r, self._rule_tester, self)
+        elif isinstance(r, ImageRule):
+            dlg = ImageRuleDialog(r, self._rule_tester, self)
         else:
             page_label = f"page {self.page_index + 1}"
             dlg = AreaRuleDialog(r, page_label, self)
@@ -578,7 +655,7 @@ class MainWindow(QMainWindow):
         if not path:
             return
         try:
-            rules = load_template(path)
+            rules, seg = load_template_full(path)
         except Exception as e:
             QMessageBox.critical(self, APP_NAME, f"Could not load template:\n{e}")
             return
@@ -590,6 +667,10 @@ class MainWindow(QMainWindow):
             if choice == QMessageBox.Yes:
                 self.rules = []
         self.rules.extend(rules)
+        if seg is not None:
+            self.segmentation = seg
+            if self.session:
+                self.session.set_segmentation(seg)
         self._refresh_rules_list()
         self.recompute()
 
@@ -597,10 +678,10 @@ class MainWindow(QMainWindow):
         path, _ = QFileDialog.getSaveFileName(self, "Save rule template", str(_support_dir() / "template.json"),
                                               "Rule templates (*.json)")
         if path:
-            save_template(path, self.rules)
+            save_template(path, self.rules, self.segmentation)
 
     def save_default_template(self):
-        save_template(str(default_template_path()), self.rules)
+        save_template(str(default_template_path()), self.rules, self.segmentation)
         QMessageBox.information(self, APP_NAME, "These rules will be loaded automatically next time.\n"
                                 "(Templates contain only rules, never document content.)")
 
@@ -644,6 +725,7 @@ class MainWindow(QMainWindow):
             self.hits = find_hits(self.session, self.rules)
         finally:
             QApplication.restoreOverrideCursor()
+        self._update_seg_label()
         valid = {h.key for h in self.hits}
         self.excluded &= valid
         self._refresh_review_filter()

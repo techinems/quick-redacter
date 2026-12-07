@@ -95,6 +95,7 @@ class SearchRule:
     stop_at_label: bool = True  # stop at a word that ends with ':' (the next label)
     stop_regex: str = ""  # stop at a word matching this regex (e.g. ^Age)
     value_regex: str = ""  # only redact the part of the value matching this regex
+    extra_lines: int = 0  # value may continue on up to N following lines (addresses)
     # box options (right_box / below_box / offset_box)
     dx: float = 0.0
     dy: float = 0.0
@@ -105,6 +106,10 @@ class SearchRule:
     spread: bool = False
     spread_parts: bool = False  # also each word of the value on its own (names)
     spread_ignore_lowercase: bool = False  # skip all-lowercase occurrences of parts
+    # Where single words of a value are spread: "document" or "report" (only the
+    # report the value was found in; needs report boundaries). Full values and
+    # full-name variants are always spread across the whole document.
+    parts_scope: str = "report"
     scope: PageScope = field(default_factory=PageScope)
     enabled: bool = True
     id: str = field(default_factory=_new_id)
@@ -124,7 +129,51 @@ class SearchRule:
         return re.compile(r"\s+".join(parts), flags)
 
 
-Rule = Union[AreaRule, SearchRule]
+@dataclass
+class ImageRule:
+    """Redact images and hand-drawn (vector) marks near a text label, e.g. signatures."""
+
+    pattern: str = r"signature"
+    name: str = "Signatures (images & drawings near text)"
+    regex: bool = True
+    case_sensitive: bool = False
+    distance: float = 72.0  # how far from the label to look (pt)
+    include_images: bool = True
+    include_drawings: bool = True
+    padding: float = 1.0
+    scope: PageScope = field(default_factory=PageScope)
+    enabled: bool = True
+    id: str = field(default_factory=_new_id)
+    kind: str = "image"
+
+    def describe(self) -> str:
+        what = " & ".join(w for w, on in (("images", self.include_images),
+                                          ("drawings", self.include_drawings)) if on) or "nothing"
+        return f"{what} within {self.distance:.0f} pt of “{self.pattern}” on {self.scope.describe()}"
+
+    def compiled(self) -> re.Pattern[str]:
+        return SearchRule(pattern=self.pattern, regex=self.regex,
+                          case_sensitive=self.case_sensitive).compiled()
+
+
+UUID_REGEX = r"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b"
+
+
+@dataclass
+class Segmentation:
+    """How to tell where each report (e.g. each PCR) starts in a combined PDF.
+
+    Every page is searched (only in its bottom ``bottom_fraction``, i.e. the
+    footer) for ``pattern``; pages sharing the same match belong to the same
+    report. Pages without a match belong to the report of the page before.
+    """
+
+    pattern: str = UUID_REGEX
+    bottom_fraction: float = 0.2
+    enabled: bool = True
+
+
+Rule = Union[AreaRule, SearchRule, ImageRule]
 
 
 def parse_page_spec(spec: str, page_count: int) -> set[int]:
@@ -159,22 +208,30 @@ def rule_from_dict(d: dict) -> Rule:
     if kind == "area":
         d["rect"] = tuple(d["rect"])
         return AreaRule(scope=scope, **d)
+    if kind == "image":
+        return ImageRule(scope=scope, **d)
     return SearchRule(scope=scope, **d)
 
 
-def save_template(path: str, rules: list[Rule]) -> None:
-    data = {"format": "quick-redacter-template", "version": 1,
-            "rules": [rule_to_dict(r) for r in rules]}
+def save_template(path: str, rules: list[Rule], segmentation: Segmentation | None = None) -> None:
+    data = {"format": "quick-redacter-template", "version": 2,
+            "rules": [rule_to_dict(r) for r in rules],
+            "segmentation": asdict(segmentation) if segmentation else None}
     with open(path, "w", encoding="utf-8") as fh:
         json.dump(data, fh, indent=2)
 
 
-def load_template(path: str) -> list[Rule]:
+def load_template_full(path: str) -> tuple[list[Rule], Segmentation | None]:
     with open(path, encoding="utf-8") as fh:
         data = json.load(fh)
     if data.get("format") != "quick-redacter-template":
         raise ValueError("Not a Quick Redacter rule template.")
-    return [rule_from_dict(r) for r in data["rules"]]
+    seg = data.get("segmentation")
+    return [rule_from_dict(r) for r in data["rules"]], (Segmentation(**seg) if seg else None)
+
+
+def load_template(path: str) -> list[Rule]:
+    return load_template_full(path)[0]
 
 
 # ------------------------------------------------------------------ presets
@@ -222,7 +279,53 @@ def preset_email() -> SearchRule:
     return SearchRule(name="Email addresses", pattern=r"\b[\w.+-]+@[\w-]+\.[\w.-]+\b", regex=True)
 
 
+def preset_signatures() -> ImageRule:
+    return ImageRule()
+
+
+# A label not preceded by another word on the same line: "Name :" but not
+# "Printed Name :" or "Facility Name :" (those are still caught by spreading).
+_BARE = r"(?<![A-Za-z] )(?<![A-Za-z])"
+
+
+def zoll_rescuenet_rules() -> list[Rule]:
+    """Rules for ZOLL RescueNet ePCR exports (labels use a space before the colon)."""
+    return [
+        SearchRule(
+            name="Patient name (Name :)",
+            pattern=_BARE + r"Name\s*:", regex=True, target="next_words",
+            max_words=6, spread=True, spread_parts=True, parts_scope="report",
+        ),
+        SearchRule(
+            name="Date of birth (DOB :), keeps age",
+            pattern=r"\bDOB\s*:", regex=True, target="next_words",
+            max_words=4, value_regex=DATE_REGEX, spread=True,
+        ),
+        SearchRule(
+            name="SSN (SSN :)",
+            pattern=r"\bSSN\s*:", regex=True, target="next_words", max_words=3, spread=True,
+        ),
+        SearchRule(
+            name="Phone (Phone :)",
+            pattern=r"\bPhone\s*:", regex=True, target="next_words", max_words=5, spread=True,
+        ),
+        SearchRule(
+            name="Dispatch address (Location:)",
+            pattern=r"\bLocation\s*:", regex=True, target="next_words",
+            max_words=20, extra_lines=2, spread=True,
+        ),
+        ImageRule(name="Signatures (near “Signature”)"),
+        preset_ssn(),
+        preset_phone(),
+    ]
+
+
+def zoll_rescuenet_segmentation() -> Segmentation:
+    return Segmentation(pattern=UUID_REGEX, bottom_fraction=0.2)
+
+
 PRESETS = {
+    "Signatures (images & drawings near “Signature”)": preset_signatures,
     "Patient name (label → value, redact everywhere)": preset_patient_name,
     "Date of birth (date only, keeps age)": preset_dob,
     "Social Security numbers": preset_ssn,

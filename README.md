@@ -9,8 +9,14 @@ An offline desktop app (macOS first; it also runs anywhere Python and Qt run) fo
 * **Search rules.** Find a label such as `DOB:` and redact the value next to it. You can
   redact only part of the value, for example just the date, so `Age: 64` stays.
 * **Spread.** A value found next to a label is also redacted everywhere else it appears.
-  With name splitting on, `DOE, JOHN` in a header also removes "John" and "Doe" from
-  the narrative.
+  For names, every way of writing the full name is covered, including the middle
+  initial: `DOE, JOHN A`, `John A. Doe`, `JOHN DOE` and so on.
+  Single words of the name ("John", "Doe") are redacted only inside that patient's own report.
+* **Report boundaries.** In a PDF that combines many PCRs, each report is identified by
+  an ID on every page, such as the footer UUID in ZOLL RescueNet exports. Page numbers
+  can't be used, because "Page X of Y" counts across the whole document.
+* **Signatures.** Signature images, and signatures drawn as vector ink, near a
+  "Signature" label are removed. Boxes, table borders and signature lines are left alone.
 * **Page-by-page preview.** Pending boxes are drawn over each page. **Show Result** (R)
   renders the page exactly as it will be saved.
 * **Review list.** Every match is listed. Untick one, or click its box on the page, to
@@ -36,7 +42,27 @@ To run from source instead:
 ./scripts/run.sh
 ```
 
-## Example: a batch of PCRs
+## ZOLL RescueNet PCRs
+
+The RescueNet rule set is loaded automatically on first launch. You can also add it with
+**Rules → Add ZOLL RescueNet Rules**.
+
+| What | How |
+|---|---|
+| `Name :` | Redacts the value after the label. The full name, in any format (including the top-right page header and the "Printed Name" in the signatures section), is then removed from the whole document. First and last names on their own are removed only within the same PCR. |
+| `DOB :` | Redacts only the date; `Age :` stays. The date is removed everywhere else too. |
+| `SSN :`, `Phone :` | Redacts the value after the label and every other occurrence, such as a callback number in the narrative. As a safety net, any SSN- or phone-shaped number anywhere is also redacted. |
+| `Location:` | The dispatch address, including up to two continuation lines in the same column. It's also removed anywhere else it appears. |
+| Signatures | Images and pen strokes within 1 inch of any "Signature" label. This currently includes crew signatures. |
+| Report boundaries | The PCR's UUID in the bottom 20 % of each page. The Rules tab shows how many PCRs were detected, and each page thumbnail shows its PCR number. |
+
+Labels are matched case-insensitively and with or without a space before the colon.
+`Name :` only counts when no other word comes before it on the same line, so
+"Facility Name :" isn't treated as the patient's name.
+
+After adjusting the rules to your exports, use **Rules → Save Rules as Default Template**.
+
+## Example: a batch of PCRs (generic)
 
 1. **Open PDF…** (⌘O), or drag the PDF onto the window or the Dock icon.
 2. **Rules → Add EMS Starter Rules.** This adds two rules:
@@ -65,8 +91,9 @@ To run from source instead:
 | Redact: words after the label | Take words on the same line after the label. Stops at the max word count, at a gap larger than *max gap*, at the next label (a word ending in `:` or another match of the same pattern), or at *Stop before*. |
 | Only redact | A regex applied to the value; only that part is redacted. The **Dates** button fills in a date pattern. |
 | Box to the right / below / custom offset | A fixed-size box positioned relative to the label. Use for values in odd layouts. |
+| Continues on lines below | The value may wrap onto up to N lines that start in the same column (addresses). A line containing a label ends it. |
 | Spread | Also redact every other occurrence of each value found, anywhere in the file. |
-| …each word on its own | Also spread each part of the value (for names). Titles and suffixes like Mr/Jr are ignored. |
+| …each word on its own | Name mode: redact every way of writing the full name across the whole file, and each part of the name either within the same report or everywhere. Titles and suffixes like Mr/Jr are ignored. |
 | Skip all-lowercase | When spreading parts, ignore lowercase occurrences ("will", "may", "mark"). |
 | Search pages | Limit where the label is searched for. |
 
@@ -79,7 +106,8 @@ The rule editor shows a live count of matches and the values found while you typ
 2. Each box becomes a real redaction:
    * text glyphs under the box are deleted,
    * image pixels under the box are blanked,
-   * vector drawings fully under the box are removed.
+   * vector drawings fully under the box are removed. Signature boxes are sized so pen
+     strokes are entirely covered and deleted.
 3. These are removed from the whole document:
    * metadata (title, author…) and XMP,
    * bookmarks,
@@ -93,7 +121,9 @@ The rule editor shows a live count of matches and the values found while you typ
    page content remain.
 6. The output is re-opened and verified:
    * no glyph remains under any box,
-   * no redacted value or name part appears anywhere else,
+   * no redacted value or name variant appears anywhere else, and no name part appears
+     anywhere in its own report,
+   * no pen strokes remain under signature boxes,
    * no metadata, annotations, form fields, attachments or bookmarks remain.
 
 ## Command line (batch)
@@ -141,7 +171,8 @@ numbers and email addresses.
 .venv/bin/python -m pytest -q
 ```
 
-The tests generate synthetic PCRs with fake patients (`tests/sample_pdf.py`).
+The tests generate synthetic PCRs with fake patients: `tests/sample_pdf.py` (generic) and
+`tests/sample_rescuenet.py` (RescueNet-style layout).
 `*.pdf` is git-ignored so real documents are never committed.
 
 PyMuPDF is pinned below 2.0: 2.x shifts the remaining text on a line after a

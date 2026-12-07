@@ -28,7 +28,8 @@ from typing import Callable, Iterable
 
 import pymupdf
 
-from .rules import AreaRule, PageScope, Rule, SearchRule, parse_page_spec
+from .rules import (AreaRule, ImageRule, PageScope, Rule, SearchRule, Segmentation,
+                    parse_page_spec)
 
 # Ligatures are expanded so that names such as "Griffin" are matched normally.
 _TEXT_FLAGS = (pymupdf.TEXTFLAGS_RAWDICT | pymupdf.TEXT_PRESERVE_WHITESPACE) & ~(
@@ -71,8 +72,10 @@ class Hit:
     rule_id: str
     rule_name: str
     text: str
-    source: str  # "area" | "search" | "spread"
-    spread_terms: tuple[str, ...] = ()
+    source: str  # "area" | "search" | "spread" | "image"
+    spread_terms: tuple[str, ...] = ()  # spread across the whole document
+    local_terms: tuple[str, ...] = ()  # spread only within ``report_pages``
+    report_pages: tuple[int, ...] = ()
 
     @property
     def key(self) -> str:
@@ -142,6 +145,49 @@ class RedactionSession:
                 pass
         self._lines: dict[int, list[Line]] = {}
         self._text: dict[int, str] = {}
+        self.segmentation: Segmentation | None = None
+        self.report_of: list[int] = [0] * self.doc.page_count
+        self.report_keys: list[str] = []
+
+    # -- reports (e.g. one PCR each) inside the combined PDF
+    def set_segmentation(self, seg: Segmentation | None) -> None:
+        self.segmentation = seg if seg and seg.enabled and seg.pattern.strip() else None
+        self.report_of = [0] * self.page_count
+        self.report_keys = []
+        if self.segmentation is None:
+            return
+        rx = re.compile(self.segmentation.pattern, re.IGNORECASE)
+        frac = min(1.0, max(0.01, self.segmentation.bottom_fraction))
+        ids: dict[str, int] = {}
+        current = -1
+        for p in range(self.page_count):
+            page = self.doc[p]
+            height = pymupdf.Rect(page.cropbox).height
+            cutoff = page.cropbox.y0 + height * (1.0 - frac)
+            key = None
+            for ln in self.lines(p):
+                if ln.bbox.y1 < cutoff:
+                    continue
+                m = rx.search(ln.text)
+                if m:
+                    key = m.group(0).lower()
+                    break
+            if key is not None:
+                if key not in ids:
+                    ids[key] = len(ids)
+                    self.report_keys.append(key)
+                current = ids[key]
+            self.report_of[p] = max(current, 0)
+        if not self.report_keys:
+            self.report_keys = []
+
+    @property
+    def report_count(self) -> int:
+        return max(1, len(self.report_keys))
+
+    def report_pages(self, page: int) -> list[int]:
+        rid = self.report_of[page]
+        return [p for p in range(self.page_count) if self.report_of[p] == rid]
 
     # -- basic info
     @property
@@ -283,38 +329,58 @@ def _word_rect(word: list[tuple[str, pymupdf.Rect]]) -> pymupdf.Rect:
     return r
 
 
-def _next_words_value(session: RedactionSession, page: int, line: Line, m: re.Match[str],
-                      anchor: pymupdf.Rect, rule: SearchRule,
-                      pattern: re.Pattern[str]) -> list[tuple[pymupdf.Rect, str]]:
-    chars = _chars_right_of(session, page, anchor, line, m.end())
-    words = _group_words(chars)
-    stop_re = re.compile(rule.stop_regex, re.IGNORECASE) if rule.stop_regex else None
-    texts = ["".join(c for c, _ in w) for w in words]
+def _is_label_at(texts: list[str], k: int) -> bool:
+    """Word ``k`` ends a label: "Phone:" or "Phone" followed by ":" ("Phone :")."""
+    return texts[k].endswith(":") or (k + 1 < len(texts) and texts[k + 1].startswith(":"))
 
+
+def _select_words(words: list[list[tuple[str, pymupdf.Rect]]], start_x: float, first_gap: float,
+                  rule: SearchRule, pattern: re.Pattern[str], stop_re: re.Pattern[str] | None,
+                  limit: int) -> list[list[tuple[str, pymupdf.Rect]]]:
+    texts = ["".join(c for c, _ in w) for w in words]
     chosen: list[list[tuple[str, pymupdf.Rect]]] = []
-    prev_x1 = anchor.x1
+    prev_x1 = start_x
     for k, w in enumerate(words):
         wr = _word_rect(w)
         gap = wr.x0 - prev_x1
-        if gap > (rule.first_gap if not chosen else rule.max_gap):
+        if gap > (first_gap if not chosen else rule.max_gap):
             break
         rest = " ".join(texts[k:])
-        if chosen or k > 0:
-            # Another label starts here: stop before it.
-            if pattern.match(rest):
-                break
+        if k > 0 and pattern.match(rest):  # the same label again
+            break
         if stop_re and stop_re.match(rest):
             break
-        if rule.stop_at_label and texts[k].endswith(":"):
+        # Stop at the next label. (Deliberately no guessing about multi-word
+        # labels: cutting a value short would leave PHI behind, while taking
+        # one extra word of a label only over-redacts.)
+        if rule.stop_at_label and (texts[k].startswith(":") or _is_label_at(texts, k)):
             break
         chosen.append(w)
         prev_x1 = wr.x1
-        if len(chosen) >= rule.max_words:
+        if len(chosen) >= limit:
             break
-    if not chosen:
-        return []
+    return chosen
 
-    # Flatten chosen words into a single string with per-char boxes.
+
+def _line_chars_in_band(session: RedactionSession, page: int, y0: float, y1: float,
+                        xmin: float) -> tuple[list[tuple[str, pymupdf.Rect]], float]:
+    """Characters whose vertical centre is in [y0, y1] and that start at or right of xmin."""
+    chars = []
+    bottom = y0
+    for ln in session.lines(page):
+        if ln.bbox.y1 < y0 or ln.bbox.y0 > y1:
+            continue
+        for c, b in zip(ln.text, ln.boxes):
+            cy = (b.y0 + b.y1) / 2
+            if y0 <= cy <= y1 and b.x0 >= xmin:
+                chars.append((c, b))
+                bottom = max(bottom, b.y1)
+    chars.sort(key=lambda t: t[1].x0)
+    return chars, bottom
+
+
+def _words_to_hits(chosen: list[list[tuple[str, pymupdf.Rect]]], rule: SearchRule
+                   ) -> list[tuple[pymupdf.Rect, str]]:
     s_chars: list[str] = []
     s_boxes: list[pymupdf.Rect | None] = []
     for i, w in enumerate(chosen):
@@ -325,15 +391,12 @@ def _next_words_value(session: RedactionSession, page: int, line: Line, m: re.Ma
             s_chars.append(c)
             s_boxes.append(b)
     value = "".join(s_chars)
-
-    spans: list[tuple[int, int]]
     if rule.value_regex:
         flags = 0 if rule.case_sensitive else re.IGNORECASE
         spans = [(vm.start(), vm.end()) for vm in re.finditer(rule.value_regex, value, flags)
                  if vm.end() > vm.start()]
     else:
         spans = [(0, len(value))]
-
     out = []
     for a, b in spans:
         r = pymupdf.Rect()
@@ -342,6 +405,46 @@ def _next_words_value(session: RedactionSession, page: int, line: Line, m: re.Ma
                 r |= bx
         if not r.is_empty:
             out.append((r, value[a:b].strip()))
+    return out
+
+
+def _next_words_value(session: RedactionSession, page: int, line: Line, m: re.Match[str],
+                      anchor: pymupdf.Rect, rule: SearchRule,
+                      pattern: re.Pattern[str]) -> list[tuple[pymupdf.Rect, str]]:
+    stop_re = re.compile(rule.stop_regex, re.IGNORECASE) if rule.stop_regex else None
+    words = _group_words(_chars_right_of(session, page, anchor, line, m.end()))
+    chosen = _select_words(words, anchor.x1, rule.first_gap, rule, pattern, stop_re, rule.max_words)
+    if not chosen:
+        return []
+    out = _words_to_hits(chosen, rule)
+
+    # Continuation lines: text directly below the value, starting in the same
+    # column (multi-line addresses). Stops at a blank line, at text that starts
+    # elsewhere, or at the next label.
+    col_x = _word_rect(chosen[0]).x0
+    line_h = max(anchor.height, 1.0)
+    prev_bottom = max(_word_rect(w).y1 for w in chosen)
+    remaining = rule.max_words - len(chosen)
+    for _ in range(max(0, rule.extra_lines)):
+        if remaining <= 0:
+            break
+        chars, bottom = _line_chars_in_band(session, page, prev_bottom - 0.2 * line_h,
+                                            prev_bottom + 0.9 * line_h, col_x - 2)
+        words = _group_words(chars)
+        if not words or abs(_word_rect(words[0]).x0 - col_x) > 4:
+            break
+        if rule.stop_at_label and any(":" in "".join(c for c, _ in w) for w in words):
+            break  # that line is another field ("Location Type : …")
+        more = _select_words(words, _word_rect(words[0]).x0, 0.5, rule, pattern, stop_re, remaining)
+        if not more:
+            break
+        out.extend(_words_to_hits(more, rule))
+        remaining -= len(more)
+        prev_bottom = max(_word_rect(w).y1 for w in more)
+    if len(out) > 1 and not rule.value_regex:
+        # Report a multi-line value as one value for spreading/verification.
+        joined = " ".join(t for _, t in out)
+        out = [(r, joined if i == 0 else t) for i, (r, t) in enumerate(out)]
     return out
 
 
@@ -356,30 +459,143 @@ def _box_for(rule: SearchRule, anchor: pymupdf.Rect) -> pymupdf.Rect:
     return pymupdf.Rect(x0, y0, x0 + rule.width, y0 + h)
 
 
-def _spread_terms(value: str, parts: bool) -> list[str]:
-    terms = []
-    full = _norm_ws(value).strip(" ,;:")
-    if len(full) >= 2:
-        terms.append(full)
-    if parts:
-        for tok in re.split(r"[\s,;:/()\[\]\"]+|-(?=\w)", value):
-            tok = tok.strip(".'’`-")
-            if len(tok) < 2 or tok.lower() in _SPREAD_STOPWORDS or tok.isdigit():
-                continue
-            if not any(ch.isalpha() for ch in tok):
-                continue
-            terms.append(tok)
-    return terms
+def _name_parts(value: str) -> list[str]:
+    parts = []
+    for tok in re.split(r"[\s,;:/()\[\]\"]+|-(?=\w)", value):
+        tok = tok.strip(".'’`-")
+        if len(tok) < 2 or tok.lower() in _SPREAD_STOPWORDS or tok.isdigit():
+            continue
+        if not any(ch.isalpha() for ch in tok):
+            continue
+        parts.append(tok)
+    return parts
+
+
+def _name_variants(value: str) -> set[str]:
+    """Other ways the same full name is written: "DOE, JOHN A" ↔ "John A. Doe"."""
+    v = _norm_ws(value).strip(" ,;")
+    if "," in v:
+        last, _, rest = v.partition(",")
+        last_parts, rest_parts = last.split(), rest.split()
+    else:
+        words = v.split()
+        if len(words) < 2:
+            return set()
+        last_parts, rest_parts = [words[-1]], words[:-1]
+    if not last_parts or not rest_parts:
+        return set()
+    clean = lambda w: w.strip(".,")  # noqa: E731
+    last = " ".join(clean(w) for w in last_parts)
+    first = clean(rest_parts[0])
+    middles = [clean(w) for w in rest_parts[1:] if clean(w)]
+    mid_options = {""}
+    if middles:
+        mid_options |= {" ".join(middles), " ".join(m[0] for m in middles),
+                        " ".join(m[0] + "." for m in middles)}
+    out = set()
+    for mid in mid_options:
+        out.add(_norm_ws(f"{last}, {first} {mid}"))
+        out.add(_norm_ws(f"{first} {mid} {last}"))
+    return {o for o in out if len(o) >= 3}
+
+
+def _term_alt(term: str) -> str:
+    toks = re.findall(r"[^\s,]+|,", term)
+    out = ""
+    for i, t in enumerate(toks):
+        if t == ",":
+            out += r"\s*,\s*"
+        else:
+            if i and toks[i - 1] != ",":
+                out += r"\s+"
+            out += re.escape(t)
+    return out
 
 
 def _term_regex(terms: Iterable[str]) -> re.Pattern[str] | None:
-    uniq = sorted({t.lower() for t in terms if t}, key=len, reverse=True)
+    uniq = sorted({t.lower() for t in terms if t and t.strip()}, key=len, reverse=True)
     if not uniq:
         return None
-    alts = [r"\s+".join(re.escape(p) for p in t.split()) for t in uniq]
     # Alphanumeric word boundaries: "John" matches in "John's" and "Pt:John"
     # but not inside "Johnson".
-    return re.compile(r"(?<![^\W_])(?:" + "|".join(alts) + r")(?![^\W_])", re.IGNORECASE)
+    return re.compile(r"(?<![^\W_])(?:" + "|".join(_term_alt(t) for t in uniq) + r")(?![^\W_])",
+                      re.IGNORECASE)
+
+
+def _image_hits(session: RedactionSession, rule: ImageRule) -> list[Hit]:
+    try:
+        pattern = rule.compiled()
+    except re.error:
+        return []
+    hits: list[Hit] = []
+    for p in session.scope_pages(rule.scope):
+        anchors = [r for _i, r, _t in _find_on_page(session, p, pattern)]
+        if not anchors:
+            continue
+        page = session.page(p)
+        page_area = abs(pymupdf.Rect(page.cropbox).get_area()) or 1.0
+        zones = [_pad(a, rule.distance) for a in anchors]
+        if rule.include_images:
+            for info in page.get_image_info():
+                r = pymupdf.Rect(info["bbox"])
+                if r.is_empty or r.get_area() > 0.5 * page_area:  # skip full-page backgrounds
+                    continue
+                if any(r.intersects(z) for z in zones):
+                    hits.append(Hit(p, tuple(_pad(r, rule.padding)), rule.id, rule.name,
+                                    "[image]", "image"))
+        if rule.include_drawings:
+            for z in zones:
+                cluster = pymupdf.Rect()
+                stroke_pad = 0.0
+                for path in page.get_drawings():
+                    r = pymupdf.Rect(path["rect"])
+                    if not r.intersects(z) or not _looks_handwritten(path):
+                        continue
+                    cluster |= _path_extent(path)
+                    # MuPDF only deletes a stroked path whose worst-case outline
+                    # (miter limit 10 x line width) is fully inside the box.
+                    stroke_pad = max(stroke_pad, 10.0 * (path.get("width") or 1.0))
+                if not cluster.is_empty:
+                    hits.append(Hit(p, tuple(_pad(cluster, max(rule.padding, stroke_pad) + 1)),
+                                    rule.id, rule.name, "[drawn signature]", "image"))
+    return hits
+
+
+def _path_extent(path: dict) -> pymupdf.Rect:
+    """Bounds of a path *including Bezier control points*: MuPDF only deletes a
+    drawing when this whole extent is covered, so the box must contain it."""
+    r = pymupdf.Rect(path["rect"])
+    w = (path.get("width") or 1.0) / 2 + 0.5
+    for it in path.get("items", []):
+        for v in it[1:]:
+            if isinstance(v, pymupdf.Point):
+                r |= pymupdf.Rect(v.x - w, v.y - w, v.x + w, v.y + w)
+            elif isinstance(v, (pymupdf.Rect, pymupdf.Quad)):
+                r |= pymupdf.Rect(v.rect if isinstance(v, pymupdf.Quad) else v)
+    return r
+
+
+def _looks_handwritten(path: dict) -> bool:
+    """Curves or several slanted strokes (signatures), not boxes, rules or underlines."""
+    items = path.get("items", [])
+    if any(it[0] == "c" for it in items):
+        return True
+    slanted = 0
+    for it in items:
+        if it[0] == "l":
+            a, b = it[1], it[2]
+            if abs(a.x - b.x) > 0.5 and abs(a.y - b.y) > 0.5:
+                slanted += 1
+    return slanted >= 3
+
+
+def _find_on_page(session: RedactionSession, p: int, pattern: re.Pattern[str]):
+    for line in session.lines(p):
+        for m in pattern.finditer(line.text):
+            if m.end() > m.start():
+                r = line.span_rect(m.start(), m.end())
+                if r is not None:
+                    yield p, r, m.group(0)
 
 
 def find_hits(session: RedactionSession, rules: list[Rule],
@@ -397,6 +613,9 @@ def find_hits(session: RedactionSession, rules: list[Rule],
                 text = _norm_ws(session.page(p).get_textbox(r))
                 hits.append(Hit(p, tuple(r), rule.id, rule.name, text, "area"))
             continue
+        if isinstance(rule, ImageRule):
+            hits.extend(_image_hits(session, rule))
+            continue
 
         try:
             pattern = rule.compiled()
@@ -404,7 +623,7 @@ def find_hits(session: RedactionSession, rules: list[Rule],
             continue
         if not rule.pattern.strip():
             continue
-        values: list[str] = []
+        values: list[tuple[int, str]] = []
         for p in session.scope_pages(rule.scope):
             for line in session.lines(p):
                 for m in pattern.finditer(line.text):
@@ -425,30 +644,66 @@ def find_hits(session: RedactionSession, rules: list[Rule],
                         r = _pad(r, rule.padding)
                         hits.append(Hit(p, tuple(r), rule.id, rule.name, text, "search"))
                         if text:
-                            values.append(text)
+                            values.append((p, text))
 
         if rule.spread and values:
-            terms: list[str] = []
-            for v in values:
-                terms.extend(_spread_terms(v, rule.spread_parts))
-            rx = _term_regex(terms)
-            if rx is None:
-                continue
-            terms_t = tuple(sorted({t.lower() for t in terms}))
-            for p in range(session.page_count):
-                for line in session.lines(p):
-                    for m in rx.finditer(line.text):
-                        if rule.spread_ignore_lowercase and m.group(0).islower():
-                            continue
-                        r = line.span_rect(m.start(), m.end())
-                        if r is None:
-                            continue
-                        r = _pad(r, rule.padding)
-                        hits.append(Hit(p, tuple(r), rule.id + "#spread", rule.name + " (elsewhere)",
-                                        m.group(0), "spread", terms_t))
+            hits.extend(_spread_hits(session, rule, values))
     if progress:
         progress(total, total)
     return _dedupe(hits)
+
+
+def _spread_hits(session: RedactionSession, rule: SearchRule,
+                 values: list[tuple[int, str]]) -> list[Hit]:
+    """Redact other occurrences of found values.
+
+    Full values (and, for names, every way of writing the full name) are
+    searched across the whole document. Single words of a value (first or last
+    name alone) are searched only within the same report when
+    ``parts_scope == "report"`` and report boundaries are set, which avoids
+    redacting e.g. "will" everywhere because one patient is named Will.
+    """
+    doc_terms: set[str] = set()
+    local: dict[int, set[str]] = {}  # report id -> terms
+    for p, v in values:
+        full = _norm_ws(v).strip(" ,;:")
+        if len(full) >= 2:
+            doc_terms.add(full)
+        if rule.spread_parts:
+            doc_terms |= _name_variants(v)
+            parts = _name_parts(v)
+            if rule.parts_scope == "report":
+                local.setdefault(session.report_of[p], set()).update(parts)
+            else:
+                doc_terms.update(parts)
+
+    out: list[Hit] = []
+    doc_t = tuple(sorted(t.lower() for t in doc_terms))
+
+    def scan(pages: Iterable[int], rx: re.Pattern[str], local_t: tuple[str, ...],
+             rpages: tuple[int, ...]):
+        for p in pages:
+            for line in session.lines(p):
+                for m in rx.finditer(line.text):
+                    if rule.spread_ignore_lowercase and m.group(0).islower() and " " not in m.group(0):
+                        continue
+                    r = line.span_rect(m.start(), m.end())
+                    if r is None:
+                        continue
+                    out.append(Hit(p, tuple(_pad(r, rule.padding)), rule.id + "#spread",
+                                   rule.name + " (elsewhere)", m.group(0), "spread",
+                                   doc_t, local_t, rpages))
+
+    rx = _term_regex(doc_terms)
+    if rx is not None:
+        scan(range(session.page_count), rx, (), ())
+    for rid, terms in local.items():
+        rx = _term_regex(terms)
+        if rx is None:
+            continue
+        pages = tuple(p for p in range(session.page_count) if session.report_of[p] == rid)
+        scan(pages, rx, tuple(sorted(t.lower() for t in terms)), pages)
+    return out
 
 
 def _dedupe(hits: list[Hit]) -> list[Hit]:
@@ -583,16 +838,27 @@ def verify_output(out_path: str, hits: list[Hit],
         checks.append(CheckResult("No text remains under any redaction box", not leftovers, leftovers))
 
         # 2. Redacted values / spread terms do not appear anywhere in the output.
-        terms: set[str] = set()
+        # Terms checked on every page, plus terms checked only within a report.
+        doc_terms: set[str] = set()
+        local_terms: dict[tuple[int, ...], set[str]] = {}
         for h in hits:
-            if h.source in ("search", "spread") and h.text:
-                terms.add(_norm_ws(h.text))
-            terms.update(h.spread_terms)
-        rx = _term_regex(t for t in terms if len(t) >= 2)
+            if h.source == "search" and h.text:
+                doc_terms.add(_norm_ws(h.text))
+            doc_terms.update(h.spread_terms)
+            if h.local_terms:
+                local_terms.setdefault(h.report_pages, set()).update(h.local_terms)
+        checks_to_run = [(range(doc.page_count), doc_terms)]
+        checks_to_run += [(pages, terms) for pages, terms in local_terms.items()]
         remaining: dict[str, set[int]] = {}
-        if rx is not None:
-            for i, page in enumerate(doc):
-                for line in _extract_lines(page):
+        page_lines: dict[int, list[Line]] = {}
+        for pages, terms in checks_to_run:
+            rx = _term_regex(t for t in terms if len(t) >= 2)
+            if rx is None:
+                continue
+            for i in pages:
+                if i not in page_lines:
+                    page_lines[i] = _extract_lines(doc[i])
+                for line in page_lines[i]:
                     for m in rx.finditer(line.text):
                         r = line.span_rect(m.start(), m.end())
                         if r is not None and any(r.intersects(k) for k in kept_by_page.get(i, ())):
@@ -604,7 +870,16 @@ def verify_output(out_path: str, hits: list[Hit],
             [f"“{t}” still on page(s) {', '.join(map(str, sorted(p)))}" for t, p in sorted(remaining.items())],
         ))
 
-        # 3. Document-level hiding places.
+        # 3. Hand-drawn (vector) signatures are gone from signature boxes.
+        strokes = []
+        for h in hits:
+            if h.source == "image" and h.text == "[drawn signature]":
+                for path in doc[h.page].get_drawings():
+                    if _looks_handwritten(path) and pymupdf.Rect(path["rect"]).intersects(h.prect):
+                        strokes.append(f"page {h.page + 1}: drawing at {tuple(round(v) for v in path['rect'])}")
+        checks.append(CheckResult("No hand-drawn strokes remain under signature boxes", not strokes, strokes))
+
+        # 4. Document-level hiding places.
         meta = {k: v for k, v in (doc.metadata or {}).items()
                 if k not in ("format", "encryption") and v}
         xmp = doc.get_xml_metadata() or ""

@@ -47,3 +47,36 @@ def test_open_rules_preview_exclude_save(app, tmp_path, monkeypatch):
     report = verify_output(str(out), enabled, kept)
     assert report.ok, report.as_text()
     w.close()
+
+
+def test_rescuenet_flow_and_dialogs(app, tmp_path, monkeypatch):
+    from quick_redacter.gui.dialogs import ImageRuleDialog, SearchRuleDialog, SegmentationDialog
+    from quick_redacter.rules import ImageRule
+
+    from .sample_rescuenet import build as build_rn
+
+    monkeypatch.setattr("quick_redacter.gui.main_window.default_template_path",
+                        lambda: tmp_path / "none.json")
+    src = tmp_path / "rn.pdf"
+    build_rn(str(src))
+    w = MainWindow()
+    w.show()
+    w.open_path(str(src))
+    w.add_rescuenet_rules()
+    assert w.session.report_count == 3
+    assert "3 report" in w.seg_label.text()
+    assert "PCR 3" in w.thumbs.item(6).text()
+    assert any(h.source == "image" for h in w.hits)
+    # dialogs build and round-trip their rules
+    sr = next(r for r in w.rules if isinstance(r, SearchRule) and r.extra_lines)
+    assert SearchRuleDialog(sr, w._rule_tester, w).rule().extra_lines == sr.extra_lines
+    ir = next(r for r in w.rules if isinstance(r, ImageRule))
+    d = ImageRuleDialog(ir, w._rule_tester, w)
+    d._test()
+    assert "box(es)" in d.result.text()
+    sd = SegmentationDialog(w.segmentation, None, w)
+    assert sd.segmentation() == w.segmentation
+    out = tmp_path / "out.pdf"
+    write_redacted(w.session, w.hits, str(out))
+    assert verify_output(str(out), w.hits).ok
+    w.close()

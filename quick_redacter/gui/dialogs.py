@@ -13,7 +13,8 @@ from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QDialogButtonBox, 
                                QPlainTextEdit, QPushButton, QSpinBox, QStackedWidget,
                                QVBoxLayout, QWidget)
 
-from ..rules import DATE_REGEX, SCOPE_LABELS, TARGET_LABELS, AreaRule, PageScope, SearchRule
+from ..rules import (DATE_REGEX, SCOPE_LABELS, TARGET_LABELS, UUID_REGEX, AreaRule, ImageRule,
+                     PageScope, SearchRule, Segmentation)
 
 
 def _dspin(value: float, lo: float = -2000, hi: float = 5000, step: float = 1.0) -> QDoubleSpinBox:
@@ -123,7 +124,7 @@ class SearchRuleDialog(QDialog):
         self.max_words.setValue(rule.max_words)
         self.first_gap = _dspin(rule.first_gap, 0)
         self.max_gap = _dspin(rule.max_gap, 0)
-        self.stop_at_label = QCheckBox("Stop at the next label (a word ending in “:”)")
+        self.stop_at_label = QCheckBox("Stop at the next label (“Label:” or “Label :”)")
         self.stop_at_label.setChecked(rule.stop_at_label)
         self.stop_regex = QLineEdit(rule.stop_regex)
         self.stop_regex.setPlaceholderText(r"e.g. ^Age\b  (regex; value stops before this)")
@@ -141,6 +142,12 @@ class SearchRuleDialog(QDialog):
         f.addRow("", self.stop_at_label)
         f.addRow("Stop before", self.stop_regex)
         f.addRow("Only redact", vr)
+        self.extra_lines = QSpinBox()
+        self.extra_lines.setRange(0, 20)
+        self.extra_lines.setValue(rule.extra_lines)
+        self.extra_lines.setToolTip("The value may continue on this many lines below, starting in the "
+                                    "same column (e.g. a two-line address)")
+        f.addRow("Continues on lines below (max)", self.extra_lines)
 
         # --- box options
         bx = QWidget()
@@ -168,10 +175,24 @@ class SearchRuleDialog(QDialog):
         self.spread_parts.setChecked(rule.spread_parts)
         self.spread_lower = QCheckBox("Skip all-lowercase occurrences (fewer false hits like “will”, “may”)")
         self.spread_lower.setChecked(rule.spread_ignore_lowercase)
+        self.parts_scope = QComboBox()
+        self.parts_scope.addItem("only in the same report (needs Report Boundaries)", "report")
+        self.parts_scope.addItem("anywhere in the document", "document")
+        self.parts_scope.setCurrentIndex(max(0, self.parts_scope.findData(rule.parts_scope)))
+        ps = QHBoxLayout()
+        ps.addWidget(QLabel("      Single words are redacted"))
+        ps.addWidget(self.parts_scope, 1)
         sp = QGroupBox("Spread")
         spl = QVBoxLayout(sp)
-        for w in (self.spread, self.spread_parts, self.spread_lower):
+        for w in (self.spread, self.spread_parts):
             spl.addWidget(w)
+        spl.addLayout(ps)
+        spl.addWidget(self.spread_lower)
+        note = QLabel("Full values, and every way of writing a full name (“DOE, JOHN A” ↔ “John A. Doe”), "
+                      "are always redacted across the whole document.")
+        note.setWordWrap(True)
+        note.setStyleSheet("color: gray")
+        spl.addWidget(note)
 
         self.scope = ScopeEditor(rule.scope)
 
@@ -206,8 +227,9 @@ class SearchRuleDialog(QDialog):
             w.textChanged.connect(self._timer.start)
         for w in (self.regex, self.case, self.stop_at_label, self.spread, self.spread_parts, self.spread_lower):
             w.toggled.connect(self._timer.start)
+        self.parts_scope.currentIndexChanged.connect(self._timer.start)
         for w in (self.max_words, self.first_gap, self.max_gap, self.dx, self.dy, self.width,
-                  self.height, self.padding):
+                  self.height, self.padding, self.extra_lines):
             w.valueChanged.connect(self._timer.start)
         self.target.currentIndexChanged.connect(self._sync_target)
         self.scope.mode.currentIndexChanged.connect(self._timer.start)
@@ -224,6 +246,7 @@ class SearchRuleDialog(QDialog):
         on = self.spread.isChecked()
         self.spread_parts.setEnabled(on)
         self.spread_lower.setEnabled(on)
+        self.parts_scope.setEnabled(on)
 
     def _validate(self) -> str | None:
         if not self.pattern.text().strip():
@@ -270,6 +293,8 @@ class SearchRuleDialog(QDialog):
         r.stop_at_label = self.stop_at_label.isChecked()
         r.stop_regex = self.stop_regex.text().strip()
         r.value_regex = self.value_regex.text().strip()
+        r.extra_lines = self.extra_lines.value()
+        r.parts_scope = self.parts_scope.currentData()
         r.dx, r.dy = self.dx.value(), self.dy.value()
         r.width, r.height = self.width.value(), self.height.value()
         r.padding = self.padding.value()
@@ -278,6 +303,135 @@ class SearchRuleDialog(QDialog):
         r.spread_ignore_lowercase = self.spread_lower.isChecked()
         r.scope = self.scope.scope()
         return r
+
+
+class ImageRuleDialog(QDialog):
+    """Images and hand-drawn marks near a label (signatures)."""
+
+    def __init__(self, rule: ImageRule, tester=None, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Signature / image redaction")
+        self.setMinimumWidth(520)
+        self._rule = copy.deepcopy(rule)
+        self._tester = tester
+        self.name = QLineEdit(rule.name)
+        self.pattern = QLineEdit(rule.pattern)
+        self.regex = QCheckBox("Regular expression")
+        self.regex.setChecked(rule.regex)
+        self.distance = _dspin(rule.distance, 0, 1000)
+        self.images = QCheckBox("Images (scanned/captured signatures, photos)")
+        self.images.setChecked(rule.include_images)
+        self.drawings = QCheckBox("Hand-drawn strokes (signatures captured as vector ink)")
+        self.drawings.setChecked(rule.include_drawings)
+        self.scope = ScopeEditor(rule.scope)
+        self.result = QLabel()
+        form = QFormLayout()
+        form.addRow("Name", self.name)
+        prow = QHBoxLayout()
+        prow.addWidget(self.pattern, 1)
+        prow.addWidget(self.regex)
+        form.addRow("Near text", prow)
+        form.addRow("Within", self.distance)
+        form.addRow("", self.images)
+        form.addRow("", self.drawings)
+        form.addRow("Pages", self.scope)
+        hint = QLabel("Boxes, table borders, underlines and full-page backgrounds are left alone. "
+                      "Use e.g. “Patient Signature” to keep crew signatures.")
+        hint.setWordWrap(True)
+        hint.setStyleSheet("color: gray")
+        bb = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        bb.accepted.connect(self.accept)
+        bb.rejected.connect(self.reject)
+        lay = QVBoxLayout(self)
+        lay.addLayout(form)
+        lay.addWidget(hint)
+        lay.addWidget(self.result)
+        lay.addWidget(bb)
+        self._timer = QTimer(self, singleShot=True, interval=250)
+        self._timer.timeout.connect(self._test)
+        self.pattern.textChanged.connect(self._timer.start)
+        self.distance.valueChanged.connect(self._timer.start)
+        for w in (self.regex, self.images, self.drawings):
+            w.toggled.connect(self._timer.start)
+        self._timer.start()
+
+    def _test(self):
+        if self._tester:
+            n, pages, _ = self._tester(self.rule())
+            self.result.setText(f"<b>{n}</b> image/signature box(es) on <b>{pages}</b> page(s).")
+
+    def rule(self) -> ImageRule:
+        r = copy.deepcopy(self._rule)
+        r.name = self.name.text().strip() or "Signatures"
+        r.pattern = self.pattern.text().strip()
+        r.regex = self.regex.isChecked()
+        r.distance = self.distance.value()
+        r.include_images = self.images.isChecked()
+        r.include_drawings = self.drawings.isChecked()
+        r.scope = self.scope.scope()
+        return r
+
+
+class SegmentationDialog(QDialog):
+    """Where each report (PCR) starts: a per-report ID such as a footer UUID."""
+
+    def __init__(self, seg: Segmentation | None, tester=None, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Report boundaries")
+        self.setMinimumWidth(560)
+        seg = seg or Segmentation(enabled=False)
+        self._tester = tester
+        self.enabled = QCheckBox("This PDF contains several reports, each with its own ID on every page")
+        self.enabled.setChecked(seg.enabled)
+        self.pattern = QLineEdit(seg.pattern)
+        uuid_btn = QPushButton("UUID")
+        uuid_btn.clicked.connect(lambda: self.pattern.setText(UUID_REGEX))
+        self.bottom = QSpinBox()
+        self.bottom.setRange(1, 100)
+        self.bottom.setSuffix(" %")
+        self.bottom.setValue(round(seg.bottom_fraction * 100))
+        self.result = QLabel()
+        self.result.setWordWrap(True)
+        form = QFormLayout()
+        row = QHBoxLayout()
+        row.addWidget(self.pattern, 1)
+        row.addWidget(uuid_btn)
+        form.addRow("Report ID (regex)", row)
+        form.addRow("Look in the bottom", self.bottom)
+        hint = QLabel("Pages with the same ID belong to the same report; a page without one belongs to "
+                      "the report before it. Used so a name's single words (e.g. a first name “Will”) "
+                      "are only redacted inside that patient's own report. Use 100 % to search the "
+                      "whole page.")
+        hint.setWordWrap(True)
+        hint.setStyleSheet("color: gray")
+        bb = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        bb.accepted.connect(self.accept)
+        bb.rejected.connect(self.reject)
+        lay = QVBoxLayout(self)
+        lay.addWidget(self.enabled)
+        lay.addLayout(form)
+        lay.addWidget(hint)
+        lay.addWidget(self.result)
+        lay.addWidget(bb)
+        self._timer = QTimer(self, singleShot=True, interval=250)
+        self._timer.timeout.connect(self._test)
+        self.pattern.textChanged.connect(self._timer.start)
+        self.bottom.valueChanged.connect(self._timer.start)
+        self.enabled.toggled.connect(self._timer.start)
+        self._timer.start()
+
+    def segmentation(self) -> Segmentation:
+        return Segmentation(pattern=self.pattern.text().strip(), bottom_fraction=self.bottom.value() / 100,
+                            enabled=self.enabled.isChecked())
+
+    def _test(self):
+        try:
+            re.compile(self.pattern.text())
+        except re.error as e:
+            self.result.setText(f"<span style='color:#c0392b'>Invalid regular expression: {e}</span>")
+            return
+        if self._tester:
+            self.result.setText(self._tester(self.segmentation()))
 
 
 class SaveOptionsDialog(QDialog):
