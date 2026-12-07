@@ -1,0 +1,231 @@
+"""Redaction rules and rule templates.
+
+A template (a JSON file of rules) never contains document content, only the
+rule definitions (labels to look for, box geometry, page scopes), so it is safe
+to keep and share between machines.
+
+Coordinates are PDF points (1/72 inch) in the *unrotated* page space, origin at
+the top-left, which is the space PyMuPDF uses for text extraction and
+redaction annotations.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import uuid
+from dataclasses import asdict, dataclass, field
+from typing import Literal, Union
+
+ScopeMode = Literal["all", "pages", "odd", "even", "containing"]
+Target = Literal["match", "next_words", "right_box", "below_box", "offset_box"]
+
+TARGET_LABELS: dict[str, str] = {
+    "match": "The matched text itself",
+    "next_words": "Words after the label (same line)",
+    "right_box": "Box to the right of the label",
+    "below_box": "Box below the label",
+    "offset_box": "Box at a custom offset from the label",
+}
+
+SCOPE_LABELS: dict[str, str] = {
+    "all": "All pages",
+    "pages": "Specific pages",
+    "odd": "Odd pages",
+    "even": "Even pages",
+    "containing": "Pages containing text",
+}
+
+DATE_REGEX = (
+    r"\b(?:\d{1,2}[/\-.]\d{1,2}[/\-.]\d{2,4}"
+    r"|\d{4}-\d{2}-\d{2}"
+    r"|(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec)[a-z]*\.?\s+\d{1,2},?\s+\d{4}"
+    r"|\d{1,2}\s+(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec)[a-z]*\.?,?\s+\d{4})\b"
+)
+
+
+def _new_id() -> str:
+    return uuid.uuid4().hex[:10]
+
+
+@dataclass
+class PageScope:
+    mode: ScopeMode = "all"
+    # For mode "pages": 1-based list/ranges such as "1-3, 7, 10-".
+    # For mode "containing": text that must appear on the page (case-insensitive).
+    value: str = ""
+
+    def describe(self) -> str:
+        if self.mode == "pages":
+            return f"pages {self.value}"
+        if self.mode == "containing":
+            return f"pages containing “{self.value}”"
+        return SCOPE_LABELS[self.mode].lower()
+
+
+@dataclass
+class AreaRule:
+    """A fixed rectangle redacted on every page in scope."""
+
+    rect: tuple[float, float, float, float]
+    name: str = "Area"
+    scope: PageScope = field(default_factory=PageScope)
+    enabled: bool = True
+    id: str = field(default_factory=_new_id)
+    kind: str = "area"
+
+    def describe(self) -> str:
+        x0, y0, x1, y1 = self.rect
+        return f"Box {x1 - x0:.0f}×{y1 - y0:.0f} pt at ({x0:.0f}, {y0:.0f}) on {self.scope.describe()}"
+
+
+@dataclass
+class SearchRule:
+    """Find a label/text on each page and redact something relative to it."""
+
+    pattern: str
+    name: str = "Search"
+    regex: bool = False
+    case_sensitive: bool = False
+    target: Target = "match"
+    # next_words options
+    max_words: int = 4
+    first_gap: float = 150.0  # max distance (pt) from the label to the first value word
+    max_gap: float = 6.0  # max distance (pt) between value words (~2 spaces)
+    stop_at_label: bool = True  # stop at a word that ends with ':' (the next label)
+    stop_regex: str = ""  # stop at a word matching this regex (e.g. ^Age)
+    value_regex: str = ""  # only redact the part of the value matching this regex
+    # box options (right_box / below_box / offset_box)
+    dx: float = 0.0
+    dy: float = 0.0
+    width: float = 150.0
+    height: float = 0.0  # 0 = height of the matched label
+    padding: float = 1.0
+    # spreading: also redact every other occurrence of what was found
+    spread: bool = False
+    spread_parts: bool = False  # also each word of the value on its own (names)
+    spread_ignore_lowercase: bool = False  # skip all-lowercase occurrences of parts
+    scope: PageScope = field(default_factory=PageScope)
+    enabled: bool = True
+    id: str = field(default_factory=_new_id)
+    kind: str = "search"
+
+    def describe(self) -> str:
+        how = "regex" if self.regex else "text"
+        extra = " + spread" if self.spread else ""
+        return f"{how} “{self.pattern}” → {TARGET_LABELS[self.target].lower()}{extra}"
+
+    def compiled(self) -> re.Pattern[str]:
+        flags = 0 if self.case_sensitive else re.IGNORECASE
+        if self.regex:
+            return re.compile(self.pattern, flags)
+        # Literal text, but tolerant of variable whitespace between words.
+        parts = [re.escape(p) for p in self.pattern.split()]
+        return re.compile(r"\s+".join(parts), flags)
+
+
+Rule = Union[AreaRule, SearchRule]
+
+
+def parse_page_spec(spec: str, page_count: int) -> set[int]:
+    """Parse '1-3, 7, 10-' (1-based, inclusive) into a set of 0-based indexes."""
+    pages: set[int] = set()
+    for chunk in spec.replace(";", ",").split(","):
+        chunk = chunk.strip()
+        if not chunk:
+            continue
+        if "-" in chunk:
+            a, _, b = chunk.partition("-")
+            start = int(a) if a.strip() else 1
+            end = int(b) if b.strip() else page_count
+        else:
+            start = end = int(chunk)
+        for n in range(max(1, start), min(page_count, end) + 1):
+            pages.add(n - 1)
+    return pages
+
+
+# ---------------------------------------------------------------- templates
+
+
+def rule_to_dict(rule: Rule) -> dict:
+    return asdict(rule)
+
+
+def rule_from_dict(d: dict) -> Rule:
+    d = dict(d)
+    scope = PageScope(**d.pop("scope", {}))
+    kind = d.pop("kind", "search")
+    if kind == "area":
+        d["rect"] = tuple(d["rect"])
+        return AreaRule(scope=scope, **d)
+    return SearchRule(scope=scope, **d)
+
+
+def save_template(path: str, rules: list[Rule]) -> None:
+    data = {"format": "quick-redacter-template", "version": 1,
+            "rules": [rule_to_dict(r) for r in rules]}
+    with open(path, "w", encoding="utf-8") as fh:
+        json.dump(data, fh, indent=2)
+
+
+def load_template(path: str) -> list[Rule]:
+    with open(path, encoding="utf-8") as fh:
+        data = json.load(fh)
+    if data.get("format") != "quick-redacter-template":
+        raise ValueError("Not a Quick Redacter rule template.")
+    return [rule_from_dict(r) for r in data["rules"]]
+
+
+# ------------------------------------------------------------------ presets
+
+
+def preset_patient_name() -> SearchRule:
+    return SearchRule(
+        name="Patient name (label → value, redact everywhere)",
+        pattern=r"\b(?:patient|pt\.?)\s*name\s*:?|\b(?:last|first)\s*name\s*:?|\bmiddle(?:\s*name)?\s*:",
+        regex=True,
+        target="next_words",
+        max_words=4,
+        stop_regex=r"^(?:DOB|D\.O\.B\.?|Age|Sex|Gender|MRN|Date|Weight|Race)\b",
+        spread=True,
+        spread_parts=True,
+    )
+
+
+def preset_dob() -> SearchRule:
+    return SearchRule(
+        name="Date of birth (date only, keeps age)",
+        pattern=r"\b(?:DOB|D\.O\.B\.?|Date\s+of\s+Birth|Birth\s*date)\s*:?",
+        regex=True,
+        target="next_words",
+        max_words=4,
+        value_regex=DATE_REGEX,
+        stop_regex=r"^Age\b",
+        spread=True,
+    )
+
+
+def preset_ssn() -> SearchRule:
+    return SearchRule(name="Social Security numbers", pattern=r"\b\d{3}-\d{2}-\d{4}\b", regex=True)
+
+
+def preset_phone() -> SearchRule:
+    return SearchRule(
+        name="Phone numbers",
+        pattern=r"(?:\(\d{3}\)\s*|\b\d{3}[-.\s])\d{3}[-.\s]\d{4}\b",
+        regex=True,
+    )
+
+
+def preset_email() -> SearchRule:
+    return SearchRule(name="Email addresses", pattern=r"\b[\w.+-]+@[\w-]+\.[\w.-]+\b", regex=True)
+
+
+PRESETS = {
+    "Patient name (label → value, redact everywhere)": preset_patient_name,
+    "Date of birth (date only, keeps age)": preset_dob,
+    "Social Security numbers": preset_ssn,
+    "Phone numbers": preset_phone,
+    "Email addresses": preset_email,
+}

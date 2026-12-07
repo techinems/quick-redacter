@@ -1,0 +1,30 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "quick-redacter"
+version = "0.1.0"
+description = "Offline bulk PDF redaction (fixed areas and label-based search) with page preview"
+readme = "README.md"
+license = "AGPL-3.0-or-later"
+requires-python = ">=3.10"
+authors = [{ name = "Tech in EMS, Inc." }]
+dependencies = [
+    # PyMuPDF 2.x shifts the remaining glyphs on a line after a redaction
+    # (see tests/test_engine.py::test_redaction_does_not_shift_remaining_text).
+    "pymupdf>=1.26,<2",
+    "PySide6-Essentials>=6.6",
+]
+
+[project.optional-dependencies]
+dev = ["pytest", "pyinstaller"]
+
+[project.scripts]
+quick-redacter-cli = "quick_redacter.cli:main"
+
+[project.gui-scripts]
+quick-redacter = "quick_redacter.app:main"
+
+[tool.setuptools.packages.find]
+include = ["quick_redacter*"]
