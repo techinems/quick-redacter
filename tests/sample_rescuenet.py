@@ -25,7 +25,7 @@ FONT, BOLD, ITAL = "helv", "hebo", "heit"
 PCRS = [
     dict(uuid="3f2a9c4e-1b7d-4e8a-9c1f-2d3e4f5a6b7c", last="DOE", first="JOHN", mid="A",
          dob="01/02/1960", age="64", ssn="123-45-6789", phone="(555) 123-4567",
-         loc=[(90, "123 Main St"), (90, "Apt 4B, Rear Entrance"), (36, "Springfield, MA 01605")],
+         loc=[(90, "123 Main St"), (90, "Apt 4B, Rear Entrance"), (90, "WORCESTER"), (90, "MA 01605")],
          after_name="Reason for Transport : Fall", run="49960", inc="714844",
          signer="crew", hipaa=None, sig_on_next_page=True, address=None),
     dict(uuid="a1b2c3d4-e5f6-4a5b-8c7d-9e0f1a2b3c4d", last="ROE", first="JANE", mid="M",
@@ -34,7 +34,7 @@ PCRS = [
          after_name="Primary Impression : Syncope", run="50097", inc="714965",
          signer="patient-image", hipaa="image", sig_on_next_page=False, address=None),
     dict(uuid="0c9d8e7f-6a5b-4c3d-2e1f-0a9b8c7d6e5f", last="GRIFFIN", first="WILL", mid="",
-         dob="07/04/1999", age="25", ssn="111-22-3333", phone="(555) 222-3333",
+         dob="07/04/1999", age="25", ssn="<None>", phone="(555) 222-3333",
          loc=[(90, "77 River Rd"), (90, "Lot 12"), (90, "Capital City"), (90, "MA 01701")],
          after_name="Reason for Transport : Fall", run="50101", inc="715002",
          signer="patient-drawn", hipaa=None, sig_on_next_page=True,
@@ -81,6 +81,33 @@ def _ecg(page, x, y):
     sh.draw_polyline(pts)
     sh.finish(color=(0.8, 0, 0), width=0.8, closePath=False)
     sh.commit()
+
+
+def _lab(page, x_right, y, label, value=None):
+    """RescueNet field: bold label right-aligned at x_right, value just after it."""
+    _tr(page, x_right, y, label, 8, BOLD)
+    if value is not None:
+        lines = value if isinstance(value, list) else [value]
+        for i, v in enumerate(lines):
+            _t(page, x_right + 5, y + 11 * i, v, 9)
+
+
+def _transport_block(page, y):
+    """Copied from a real RescueNet page: three columns of right-aligned labels,
+    labels wrapping onto two lines, blank fields, a multi-line destination."""
+    _lab(page, 110, y, "Doc'd By:", "Smith NRP, Pat")
+    _lab(page, 300, y, "Response Zone:", "<None>")
+    _lab(page, 470, y, "Dest Zone No:", "P3 - Worcester")
+    _lab(page, 110, y + 22, "Barriers to Care:", ["None Noted", "None"])
+    _lab(page, 300, y + 22, "Initial Pt. Acuity:", "Emergent (Yellow)")
+    _lab(page, 470, y + 22, "Destination:", ["MEMORIAL MEDICAL CENTER", "Dept: Emergency Room",
+                                             "55 LAKE AVE N", "WORCESTER", "MA 01655-0002"])
+    _lab(page, 470, y + 80, "Disp.Cen.Name:")
+    _t(page, 512, y + 80, "Divert Reason:<NONE>", 8, BOLD)
+    _tr(page, 470, y + 96, "Trauma Divert", 8, BOLD)
+    _lab(page, 470, y + 106, "Criteria:")
+    _lab(page, 110, y + 96, "Patients", "1")
+    _lab(page, 110, y + 106, "Transported:")
 
 
 def _logo_pixmap():
@@ -143,6 +170,7 @@ def build(path: str | None = None) -> bytes:
         _t(page, 36, y, "Scene Grid Locn:")
         _t(page, 36, y + 14, "Location Type : Residence")
         _t(page, 300, y + 14, "Destination : Memorial Hospital")
+        _transport_block(page, y + 44)
 
         # ---- page B: narrative, ECG, HIPAA, signatures (start)
         n += 1

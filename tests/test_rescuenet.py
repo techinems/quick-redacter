@@ -59,9 +59,11 @@ def test_all_identifiers_removed_rest_kept(redacted):
     for p in PCRS:
         assert p["last"].lower() not in low
         for v in (p["dob"], p["ssn"], p["phone"]):
-            assert v not in everything
+            if v != "<None>":
+                assert v not in everything
         for _x, line in p["loc"]:
-            assert line not in everything, line
+            if line != "WORCESTER":  # also part of the destination address, which stays
+                assert line not in everything, line
         assert f"{p['age']} Yrs" in everything
         assert p["uuid"] in everything
     assert "john" not in low and "jane" not in low
@@ -78,13 +80,13 @@ def test_all_identifiers_removed_rest_kept(redacted):
 def test_name_stops_before_next_label(redacted):
     _s, found, _hits, _out = redacted
     names = sorted(h.text for h in found if h.rule_name.startswith("Patient name") and h.source == "search")
-    assert names == ["DOE, JOHN A", "GRIFFIN, WILL", "ROE, JANE M"]  # no "Reason"/"Primary"
+    assert names == ["DOE, JOHN A", "GRIFFIN, WILL", "ROE, JANE M"]  # no "Reason"/"Primary"/"Divert"
 
 
 def test_location_runs_until_scene_grid(redacted):
     _s, found, _hits, _out = redacted
     loc = [h.text for h in found if h.rule_name.startswith("Dispatch") and h.source == "search"]
-    assert "123 Main St Apt 4B, Rear Entrance Springfield, MA 01605" in loc
+    assert "123 Main St Apt 4B, Rear Entrance WORCESTER MA 01605" in loc
     assert "77 River Rd Lot 12 Capital City MA 01701" in loc
 
 
@@ -153,3 +155,26 @@ def test_template_keeps_segmentation(tmp_path):
     assert [type(r) for r in rules] == [type(r) for r in zoll_rescuenet_rules()]
     assert [r.name for r in rules] == [r.name for r in zoll_rescuenet_rules()]
     assert seg == zoll_rescuenet_segmentation()
+
+
+def test_real_layout_fields_untouched(redacted):
+    """Things a real RescueNet page made the app redact by mistake."""
+    _s, found, _h, out = redacted
+    texts = page_texts(out)
+    for pno in (0, 3, 5):  # first page of each PCR
+        t = texts[pno]
+        for keep in ("Dest Zone No:", "P3 - Worcester", "MEMORIAL MEDICAL CENTER", "55 LAKE AVE N",
+                     "WORCESTER", "MA 01655-0002", "Disp.Cen.Name:", "Divert Reason:<NONE>",
+                     "Trauma Divert", "Criteria:", "Response Zone:", "<None>", "None Noted",
+                     "Smith NRP, Pat", "Emergent (Yellow)"):
+            assert keep in t, (pno, keep)
+    # "Disp.Cen.Name:" is not the patient's Name label
+    assert not any("Disp" in h.text or "Divert" in h.text for h in found)
+    # a lone city line of the dispatch address is never spread on its own
+    assert not any(h.source == "spread" and h.text.upper() == "WORCESTER" for h in found)
+
+
+def test_filler_values_never_spread(redacted):
+    _s, found, _h, out = redacted
+    assert not any(h.source == "spread" and "none" in h.text.lower() for h in found)
+    assert "<None>" in page_texts(out)[0]

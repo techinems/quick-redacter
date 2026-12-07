@@ -63,9 +63,15 @@ The RescueNet rule set is loaded automatically on first launch. You can also add
 | Signatures | Everything signature-like inside sections whose grey-bar header matches SIGNATURE, HIPAA, REFUSAL, CONSENT, AUTHORIZATION, RELEASE, VALUABLES or BELONGINGS is removed. That includes a crew member signing in the patient's place. Signatures in other sections (CREW INFORMATION) are kept and listed unticked in Review. The Star of Life and other letterhead repeated on several pages are never touched. |
 | Report boundaries | The PCR's UUID in the bottom 20 % of each page. The Rules tab shows how many PCRs were detected, and each page thumbnail shows its PCR number. |
 
+A value must start within 30 pt of its label, so a blank field never reaches across the
+page into another column. A multi-line value (an address) is spread only as a whole,
+never line by line, so a city line like `WORCESTER` in the dispatch address doesn't
+black out the destination hospital's address. Placeholder values (`<None>`, `N/A`,
+`Unknown`…) are never spread.
+
 Labels are matched case-insensitively and with or without a space before the colon.
-`Name :` only counts when no other word comes before it on the same line, so
-"Facility Name :" isn't treated as the patient's name.
+`Name :` only counts when it isn't the end of a longer label, so "Facility Name :" and
+"Disp.Cen.Name:" aren't treated as the patient's name.
 
 After adjusting the rules to your exports, use **Rules → Save Rules as Default Template**.
 

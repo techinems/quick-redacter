@@ -79,6 +79,9 @@ class Hit:
     # Found but kept by default (e.g. crew signatures); listed for review so the
     # user can still choose to redact it.
     default_off: bool = False
+    # False for the 2nd+ line of a multi-line value: its text is shown for
+    # review but only the whole value is spread and verified.
+    is_value: bool = True
 
     @property
     def key(self) -> str:
@@ -554,12 +557,15 @@ def _next_words_value(session: RedactionSession, page: int, line: Line, m: re.Ma
     return _join_multiline(out, rule)
 
 
-def _join_multiline(out: list[tuple[pymupdf.Rect, str]], rule: SearchRule) -> list[tuple[pymupdf.Rect, str]]:
+def _join_multiline(out: list[tuple[pymupdf.Rect, str]], rule: SearchRule
+                    ) -> list[tuple[pymupdf.Rect, str, bool]]:
+    """(rect, text, is_value). A multi-line value is one value (the joined text,
+    carried by its first line); the other lines are parts of it and are never
+    spread on their own, so e.g. a lone city line is not redacted everywhere."""
     if len(out) > 1 and not rule.value_regex:
-        # Report a multi-line value as one value for spreading/verification.
         joined = " ".join(t for _, t in out)
-        out = [(r, joined if i == 0 else t) for i, (r, t) in enumerate(out)]
-    return out
+        return [(r, joined if i == 0 else t, i == 0) for i, (r, t) in enumerate(out)]
+    return [(r, t, True) for r, t in out]
 
 
 def _until_value(session: RedactionSession, page: int, anchor: pymupdf.Rect,
@@ -583,6 +589,9 @@ def _until_value(session: RedactionSession, page: int, anchor: pymupdf.Rect,
         return None
     col_x = _word_rect(chosen[0]).x0 if chosen else anchor.x1
     top = max([_word_rect(w).y1 for w in chosen] + [anchor.y1]) - 0.2 * line_h
+    # Only the value column: right-aligned labels further down (left of the
+    # values) are never part of the value.
+    xmin = col_x - 4 if chosen else anchor.x0 - 2
     chars, _ = _line_chars_in_band(session, page, top, stop_y - 0.5, anchor.x0 - 2)
     # Group into visual lines by vertical centre.
     rows: list[list[tuple[str, pymupdf.Rect]]] = []
@@ -595,7 +604,9 @@ def _until_value(session: RedactionSession, page: int, anchor: pymupdf.Rect,
     out: list[tuple[pymupdf.Rect, str]] = []
     gap = max(rule.max_gap, 12.0)
     for row in rows:
-        words = _group_words(sorted(row, key=lambda t: t[1].x0))
+        # Words wholly in the label column are labels; a word reaching into the
+        # value column is taken whole (never half a word).
+        words = [w for w in _group_words(sorted(row, key=lambda t: t[1].x0)) if _word_rect(w).x1 > xmin]
         if not words or _word_rect(words[0]).x0 > col_x + 30:
             continue  # nothing in this column on that line (text belongs to another column)
         run = [words[0]]
@@ -616,6 +627,20 @@ def _box_for(rule: SearchRule, anchor: pymupdf.Rect) -> pymupdf.Rect:
     else:  # offset_box
         x0, y0 = anchor.x0 + rule.dx, anchor.y0 + rule.dy
     return pymupdf.Rect(x0, y0, x0 + rule.width, y0 + h)
+
+
+_FILLER = {
+    "none", "n/a", "na", "unknown", "unk", "not recorded", "not applicable", "not known",
+    "not available", "not obtained", "refused", "none noted", "null", "nil", "blank", "-", "--",
+    "no", "yes", "other", "other (not listed)",
+}
+
+
+def _is_filler(value: str) -> bool:
+    """Placeholder values ("<None>", "N/A", "Unknown"…) that must never be spread:
+    redacting them everywhere would black out every blank field."""
+    v = _norm_ws(value).strip(" <>()[]{}.,;:*").lower()
+    return len(v) < 2 or v in _FILLER
 
 
 def _name_parts(value: str) -> list[str]:
@@ -911,18 +936,18 @@ def find_hits(session: RedactionSession, rules: list[Rule],
                     anchor = line.span_rect(m.start(), m.end())
                     if anchor is None:
                         continue
-                    found: list[tuple[pymupdf.Rect, str]]
+                    found: list[tuple[pymupdf.Rect, str, bool]]
                     if rule.target == "match":
-                        found = [(anchor, m.group(0))]
+                        found = [(anchor, m.group(0), True)]
                     elif rule.target == "next_words":
                         found = _next_words_value(session, p, line, m, anchor, rule, pattern)
                     else:
                         box = _box_for(rule, anchor)
-                        found = [(box, _norm_ws(session.page(p).get_textbox(box)))]
-                    for r, text in found:
+                        found = [(box, _norm_ws(session.page(p).get_textbox(box)), True)]
+                    for r, text, is_value in found:
                         r = _pad(r, rule.padding)
-                        hits.append(Hit(p, tuple(r), rule.id, rule.name, text, "search"))
-                        if text:
+                        hits.append(Hit(p, tuple(r), rule.id, rule.name, text, "search", is_value=is_value))
+                        if text and is_value and not _is_filler(text):
                             values.append((p, text))
 
         if rule.spread and values:
@@ -1121,7 +1146,7 @@ def verify_output(out_path: str, hits: list[Hit],
         doc_terms: set[str] = set()
         local_terms: dict[tuple[int, ...], set[str]] = {}
         for h in hits:
-            if h.source == "search" and h.text:
+            if h.source == "search" and h.text and h.is_value and not _is_filler(h.text):
                 doc_terms.add(_norm_ws(h.text))
             doc_terms.update(h.spread_terms)
             if h.local_terms:

@@ -299,9 +299,13 @@ def preset_signatures() -> ImageRule:
     return ImageRule()
 
 
-# A label not preceded by another word on the same line: "Name :" but not
-# "Printed Name :" or "Facility Name :" (those are still caught by spreading).
-_BARE = r"(?<![A-Za-z] )(?<![A-Za-z])"
+# A label that is not the end of a longer label: "Name :" but not "Printed
+# Name :", "Facility Name:" or "Disp.Cen.Name:" (those are still caught by spreading).
+_BARE = r"(?<![\w.\-/&])(?<![\w.\-/&] )"
+
+# RescueNet prints a value a few points after its label; a blank field must not
+# reach across the page into another column's text.
+_REACH = 30.0
 
 
 def zoll_rescuenet_rules() -> list[Rule]:
@@ -310,31 +314,31 @@ def zoll_rescuenet_rules() -> list[Rule]:
         SearchRule(
             name="Patient name (Name :)",
             pattern=_BARE + r"Name\s*:", regex=True, target="next_words",
-            max_words=6, spread=True, spread_parts=True, parts_scope="report",
+            max_words=6, spread=True, spread_parts=True, parts_scope="report", first_gap=_REACH,
             stop_regex=r"^(?:Reason|DOB|Age|Sex|Gender|Weight|Race|MRN|SSN|Phone)\b",
         ),
         SearchRule(
             name="Date of birth (DOB :), keeps age",
             pattern=r"\bDOB\s*:", regex=True, target="next_words",
-            max_words=4, value_regex=DATE_REGEX, spread=True,
+            max_words=4, value_regex=DATE_REGEX, spread=True, first_gap=_REACH,
         ),
         SearchRule(
             name="SSN (SSN :)",
-            pattern=r"\bSSN\s*:", regex=True, target="next_words", max_words=3, spread=True,
+            pattern=r"\bSSN\s*:", regex=True, target="next_words", max_words=3, spread=True, first_gap=_REACH,
         ),
         SearchRule(
             name="Phone (Phone :)",
-            pattern=r"\bPhone\s*:", regex=True, target="next_words", max_words=5, spread=True,
+            pattern=r"\bPhone\s*:", regex=True, target="next_words", max_words=5, spread=True, first_gap=_REACH,
         ),
         SearchRule(
             name="Dispatch address (Location: … until Scene Grid Locn:)",
             pattern=r"\bLocation\s*:", regex=True, target="next_words",
-            max_words=40, max_gap=12.0, extra_lines=6, until_regex=r"Scene\s*Grid", spread=True,
+            max_words=40, max_gap=12.0, extra_lines=6, until_regex=r"Scene\s*Grid", spread=True, first_gap=_REACH,
         ),
         SearchRule(
             name="Signer address (Address1: / Address2:)",
             pattern=r"\bAddress\s*\d?\s*:", regex=True, target="next_words",
-            max_words=20, max_gap=12.0, spread=True,
+            max_words=20, max_gap=12.0, spread=True, first_gap=_REACH,
         ),
         ImageRule(name="Signatures in SIGNATURES / HIPAA / refusal sections (crew section kept)",
                   mode="sections", sections=SIGNATURE_SECTIONS_REGEX),
